@@ -1,0 +1,59 @@
+# Notch CODEOWNERS
+# Each line is a file pattern followed by one or more owners.
+# Order matters: later patterns take precedence.
+
+# Default: Platform team owns everything not otherwise specified
+* @notch-platform/team
+
+# Frontend application
+apps/web/ @notch-platform/frontend
+apps/web/src/components/ @notch-platform/frontend
+apps/web/e2e/ @notch-platform/frontend @notch-platform/qa
+
+# Backend API
+apps/api/ @notch-platform/backend
+apps/api/src/modules/ @notch-platform/backend
+apps/api/src/test/ @notch-platform/backend @notch-platform/qa
+
+# Background workers
+apps/worker/ @notch-platform/backend
+
+# Realtime server
+apps/realtime/ @notch-platform/backend
+
+# Shared packages
+packages/ @notch-platform/platform
+
+# Database schema and migrations
+packages/db/ @notch-platform/backend @notch-platform/data
+apps/api/prisma/ @notch-platform/backend @notch-platform/data
+
+# Auth and security
+packages/auth/ @notch-platform/security
+packages/rbac/ @notch-platform/security
+
+# Billing
+packages/billing/ @notch-platform/payments
+
+# AI features
+packages/ai/ @notch-platform/ai
+
+# Infrastructure
+infra/ @notch-platform/devops
+infrastructure/ @notch-platform/devops
+
+# CI/CD
+.github/ @notch-platform/devops @notch-platform/platform
+
+# Documentation and ADRs
+docs/ @notch-platform/platform
+docs/adrs/ @notch-platform/platform
+
+# RLS policies require security review
+infra/rls-policies.sql @notch-platform/security @notch-platform/data
+
+# Root config files
+package.json @notch-platform/platform
+pnpm-workspace.yaml @notch-platform/platform
+turbo.json @notch-platform/platform
+tsconfig.json @notch-platform/platform
