@@ -108,33 +108,19 @@ export const ROLE_PERMISSIONS: Record<Role, Permission[]> = {
   ],
 };
 
+/** Everyone may edit or delete their own comments; `comment:delete` covers those of others. */
+export function canDeleteComment(role: Role, isAuthor: boolean): boolean {
+  return isAuthor || hasPermission(role, 'comment:delete');
+}
+
+/** Only an owner may hand out, change or remove the owner role. */
+export function canChangeMember(actor: Role, target: Role, next?: Role): boolean {
+  if (actor === Role.OWNER) return true;
+  return hasPermission(actor, 'member:update') && target !== Role.OWNER && next !== Role.OWNER;
+}
+
 export function hasPermission(role: Role, permission: Permission): boolean {
   const permissions = ROLE_PERMISSIONS[role];
   if (!permissions) return false;
   return permissions.includes(permission);
-}
-
-export function hasAnyPermission(role: Role, permissions: Permission[]): boolean {
-  return permissions.some((p) => hasPermission(role, p));
-}
-
-export function hasAllPermissions(role: Role, permissions: Permission[]): boolean {
-  return permissions.every((p) => hasPermission(role, p));
-}
-
-// ── Custom Roles (Business/Enterprise) ──
-
-export interface CustomRole {
-  id: string;
-  workspaceId: string;
-  name: string;
-  description: string;
-  permissions: Permission[];
-  isSystem: boolean;
-  createdAt: Date;
-  updatedAt: Date;
-}
-
-export function hasCustomRolePermission(customRole: CustomRole, permission: Permission): boolean {
-  return customRole.permissions.includes(permission);
 }
