@@ -12,7 +12,5 @@ Object.assign(process.env, {
   STRIPE_WEBHOOK_SECRET: 'whsec_dummy',
   STRIPE_PRO_PRICE_ID: 'price_pro',
   STRIPE_BUSINESS_PRICE_ID: 'price_business',
-  OPENAI_API_KEY: 'dummy',
-  OPENAI_CHAT_MODEL: 'dummy',
-  OPENAI_BASE_URL: 'http://127.0.0.1:9', // unreachable; ai.test.ts starts a stand-in
+  OPENAI_API_KEY: '', // ai.test.ts starts a stand-in for the provider
 });

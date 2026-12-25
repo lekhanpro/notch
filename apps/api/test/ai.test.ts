@@ -51,7 +51,11 @@ beforeAll(async () => {
   });
   await new Promise<void>((resolve) => openai.listen(0, '127.0.0.1', resolve));
   const { port } = openai.address() as AddressInfo;
-  process.env.OPENAI_BASE_URL = `http://127.0.0.1:${port}`;
+  Object.assign(process.env, {
+    OPENAI_API_KEY: 'dummy',
+    OPENAI_CHAT_MODEL: 'dummy',
+    OPENAI_BASE_URL: `http://127.0.0.1:${port}`,
+  });
   vi.resetModules(); // the configuration is read when modules load
   const { TestServer } = await import('./support.js');
   server = await TestServer.start();
