@@ -1,173 +1,140 @@
-"use client";
+'use client';
 
-import { Draggable, Droppable } from "@hello-pangea/dnd";
-import { AnimatePresence, motion } from "framer-motion";
-import { MoreHorizontal, Plus, Trash2 } from "lucide-react";
-import { Button } from "@/components/ui/button";
+import { Draggable, Droppable } from '@hello-pangea/dnd';
+import type { ColumnDto } from '@notch/shared/types';
+import { GripVertical, MoreHorizontal, Plus, Trash2 } from 'lucide-react';
+import { Button } from '@/components/ui/button';
 import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
-  DropdownMenuSeparator,
   DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
-import { TaskCard } from "./task-card";
-import type { Column } from "./kanban-board";
+} from '@/components/ui/dropdown-menu';
+import { useWorkspace } from '@/hooks/use-workspace';
+import { cn } from '@/lib/utils';
+import { TaskCard } from './task-card';
 
-interface BoardColumnProps {
-  column: Column;
+interface Props {
+  column: ColumnDto;
   index: number;
   onAddTask: () => void;
+  onOpenTask: (taskId: string) => void;
   onDeleteTask: (taskId: string) => void;
   onDeleteColumn: () => void;
 }
-
-const cardVariants = {
-  initial: { opacity: 0, scale: 0.96, y: 8 },
-  animate: {
-    opacity: 1,
-    scale: 1,
-    y: 0,
-    transition: { duration: 0.2, ease: [0.22, 1, 0.36, 1] as const },
-  },
-  exit: {
-    opacity: 0,
-    scale: 0.96,
-    transition: { duration: 0.15 },
-  },
-};
 
 export function BoardColumn({
   column,
   index,
   onAddTask,
+  onOpenTask,
   onDeleteTask,
   onDeleteColumn,
-}: BoardColumnProps) {
+}: Props) {
+  const { can } = useWorkspace();
+  const { name, tasks, wipLimit } = column;
+  const full = wipLimit !== null && tasks.length >= wipLimit;
+
   return (
-    <Draggable draggableId={column.id} index={index}>
+    <Draggable draggableId={column.id} index={index} isDragDisabled={!can('board:manage')}>
       {(provided, snapshot) => (
-        <div
+        <section
           ref={provided.innerRef}
           {...provided.draggableProps}
-          className="w-72 shrink-0"
-          data-testid={`kanban-column-${column.id}`}
+          aria-label={name}
+          className={cn(
+            'bg-card/60 flex max-h-full w-72 shrink-0 flex-col self-start rounded-xl border',
+            snapshot.isDragging && 'ring-primary/30 shadow-lg ring-2',
+          )}
+          data-testid="kanban-column"
         >
-          <motion.div
-            layout
-            className={`flex h-full max-h-[calc(100vh-12rem)] flex-col rounded-xl border bg-muted/30 ${
-              snapshot.isDragging ? "shadow-lg ring-2 ring-primary/20" : ""
-            }`}
-          >
-            {/* Column header */}
-            <div
-              {...provided.dragHandleProps}
-              className="flex items-center justify-between px-3 py-2.5 cursor-grab active:cursor-grabbing"
-              role="button"
-              aria-roledescription="sortable column"
-              aria-label={`${column.name} column, ${column.cards.length} tasks`}
-            >
-              <div className="flex items-center gap-2">
-                <div
-                  className="h-2.5 w-2.5 rounded-full"
-                  style={{ backgroundColor: column.color }}
-                />
-                <h3 className="text-sm font-semibold">{column.name}</h3>
-                <span className="flex h-5 min-w-5 items-center justify-center rounded-full bg-muted px-1.5 text-xs font-medium text-muted-foreground">
-                  {column.cards.length}
-                </span>
+          <div className="flex items-center justify-between gap-1 px-3 py-2">
+            {can('board:manage') && (
+              <span
+                {...provided.dragHandleProps}
+                aria-label={`Move column ${name}`}
+                className="text-muted-foreground/60 hover:text-foreground -ml-1.5"
+              >
+                <GripVertical className="h-4 w-4" />
+              </span>
+            )}
+            <h2 className="flex min-w-0 flex-1 items-center gap-2 py-1 text-sm font-semibold">
+              <span
+                className="h-2.5 w-2.5 shrink-0 rounded-full"
+                style={{ backgroundColor: column.color ?? '#94a3b8' }}
+              />
+              <span className="truncate">{name}</span>
+              <span
+                className={cn(
+                  'bg-muted text-muted-foreground rounded-full px-1.5 py-0.5 text-xs font-medium',
+                  full && 'bg-amber-500/15 text-amber-800 dark:text-amber-400',
+                )}
+              >
+                {wipLimit === null ? tasks.length : `${tasks.length}/${wipLimit}`}
+              </span>
+            </h2>
+            {can('task:create') && (
+              <Button
+                variant="ghost"
+                size="icon"
+                className="h-7 w-7"
+                onClick={onAddTask}
+                aria-label={`Add task to ${name}`}
+              >
+                <Plus className="h-4 w-4" />
+              </Button>
+            )}
+            {can('board:manage') && (
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    className="h-7 w-7"
+                    aria-label={`Options for ${name}`}
+                  >
+                    <MoreHorizontal className="h-4 w-4" />
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end">
+                  <DropdownMenuItem onSelect={onDeleteColumn} disabled={tasks.length > 0}>
+                    <Trash2 className="mr-2 h-4 w-4" />
+                    {tasks.length > 0 ? 'Only empty columns can be deleted' : 'Delete column'}
+                  </DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
+            )}
+          </div>
+
+          <Droppable droppableId={column.id} type="CARD">
+            {(dropProvided, dropSnapshot) => (
+              <div
+                ref={dropProvided.innerRef}
+                {...dropProvided.droppableProps}
+                className={cn(
+                  'min-h-24 flex-1 overflow-y-auto rounded-b-xl px-2 pb-1',
+                  dropSnapshot.isDraggingOver && 'bg-accent/50',
+                )}
+              >
+                {tasks.map((task, taskIndex) => (
+                  <TaskCard
+                    key={task.id}
+                    task={task}
+                    index={taskIndex}
+                    onOpen={() => onOpenTask(task.id)}
+                    onDelete={() => onDeleteTask(task.id)}
+                  />
+                ))}
+                {dropProvided.placeholder}
+                {tasks.length === 0 && !dropSnapshot.isDraggingOver && (
+                  <p className="text-muted-foreground rounded-lg border border-dashed py-6 text-center text-xs">
+                    No tasks
+                  </p>
+                )}
               </div>
-
-              <div className="flex items-center gap-0.5">
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  className="h-7 w-7"
-                  onClick={onAddTask}
-                  aria-label={`Add task to ${column.name}`}
-                  data-testid={`kanban-add-card-${column.id}`}
-                >
-                  <Plus className="h-4 w-4" />
-                </Button>
-                <DropdownMenu>
-                  <DropdownMenuTrigger asChild>
-                    <Button variant="ghost" size="icon" className="h-7 w-7">
-                      <MoreHorizontal className="h-4 w-4" />
-                      <span className="sr-only">Column options</span>
-                    </Button>
-                  </DropdownMenuTrigger>
-                  <DropdownMenuContent align="end">
-                    <DropdownMenuItem onClick={onAddTask}>
-                      <Plus className="mr-2 h-4 w-4" />
-                      Add task
-                    </DropdownMenuItem>
-                    <DropdownMenuSeparator />
-                    <DropdownMenuItem
-                      onClick={onDeleteColumn}
-                      className="text-destructive focus:text-destructive"
-                    >
-                      <Trash2 className="mr-2 h-4 w-4" />
-                      Delete column
-                    </DropdownMenuItem>
-                  </DropdownMenuContent>
-                </DropdownMenu>
-              </div>
-            </div>
-
-            {/* Cards droppable area */}
-            <Droppable droppableId={column.id} type="CARD">
-              {(droppableProvided, droppableSnapshot) => (
-                <div
-                  ref={droppableProvided.innerRef}
-                  {...droppableProvided.droppableProps}
-                  className={`flex-1 space-y-2 overflow-y-auto px-2 pb-2 ${
-                    droppableSnapshot.isDraggingOver ? "bg-accent/30 rounded-lg" : ""
-                  }`}
-                  style={{ minHeight: 40 }}
-                >
-                  <AnimatePresence mode="popLayout">
-                    {column.cards.map((card, cardIndex) => (
-                      <motion.div
-                        key={card.id}
-                        variants={cardVariants}
-                        initial="initial"
-                        animate="animate"
-                        exit="exit"
-                        layout
-                      >
-                        <TaskCard
-                          card={card}
-                          index={cardIndex}
-                          columnId={column.id}
-                          onDelete={() => onDeleteTask(card.id)}
-                        />
-                      </motion.div>
-                    ))}
-                  </AnimatePresence>
-                  {droppableProvided.placeholder}
-
-                  {/* Empty state */}
-                  {column.cards.length === 0 && !droppableSnapshot.isDraggingOver && (
-                    <div className="flex flex-col items-center justify-center rounded-lg border border-dashed py-8">
-                      <p className="text-xs text-muted-foreground">
-                        No tasks yet
-                      </p>
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        className="mt-2 text-xs"
-                        onClick={onAddTask}
-                      >
-                        <Plus className="mr-1 h-3 w-3" />
-                        Add a task
-                      </Button>
-                    </div>
-                  )}
-                </div>
-              )}
-            </Droppable>
-          </motion.div>
-        </div>
+            )}
+          </Droppable>
+        </section>
       )}
     </Draggable>
   );

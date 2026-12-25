@@ -1,267 +1,141 @@
-"use client";
+'use client';
 
-import { useParams } from "next/navigation";
-import Link from "next/link";
-import { motion } from "framer-motion";
-import {
-  FolderKanban,
-  Columns3,
-  Users,
-  Plus,
-  ArrowRight,
-  Clock,
-  MoreHorizontal,
-} from "lucide-react";
-import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
-import { Button } from "@/components/ui/button";
-import { Badge } from "@/components/ui/badge";
-import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
-import { Separator } from "@/components/ui/separator";
-import { getInitials, formatRelativeTime } from "@/lib/utils";
+import { useQuery } from '@tanstack/react-query';
+import type { AuditLogDto, WorkspaceOverviewDto } from '@notch/shared/types';
+import { CheckCircle2, Clock, FolderKanban, TrendingUp } from 'lucide-react';
+import Link from 'next/link';
+import { PersonAvatar } from '@/components/person';
+import { PriorityBadge, STATUSES } from '@/components/priority';
+import { LoadError, LoadingCards, PageHeader } from '@/components/status';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { useWorkspace } from '@/hooks/use-workspace';
+import { api } from '@/lib/api';
+import { formatRelativeTime } from '@/lib/utils';
 
-const containerVariants = {
-  initial: { opacity: 0 },
-  animate: { opacity: 1, transition: { staggerChildren: 0.06 } },
-};
+export default function OverviewPage() {
+  const { name, path, key, slug, plan, can } = useWorkspace();
+  const { data, error, refetch } = useQuery({
+    queryKey: key('overview'),
+    queryFn: () => api.get<WorkspaceOverviewDto>(`${path}/overview`),
+    // Tasks change elsewhere all the time.
+    refetchOnMount: 'always',
+  });
+  const showActivity = can('audit:read') && plan !== 'free';
+  const { data: activity } = useQuery({
+    queryKey: key('audit'),
+    queryFn: () => api.get<AuditLogDto[]>(`${path}/audit?limit=8`),
+    enabled: showActivity,
+    refetchOnMount: 'always',
+  });
 
-const itemVariants = {
-  initial: { opacity: 0, y: 12 },
-  animate: {
-    opacity: 1,
-    y: 0,
-    transition: { duration: 0.25, ease: [0.22, 1, 0.36, 1] as const },
-  },
-};
+  if (error) return <LoadError error={error} retry={refetch} />;
 
-interface ProjectData {
-  id: string;
-  name: string;
-  slug: string;
-  description: string;
-  color: string;
-  boardCount: number;
-  memberCount: number;
-  taskCount: number;
-  completedTasks: number;
-  updatedAt: string;
-}
-
-const MOCK_PROJECTS: ProjectData[] = [
-  {
-    id: "p1",
-    name: "Web Platform",
-    slug: "web-platform",
-    description: "Main web application and dashboard",
-    color: "#6d5ce7",
-    boardCount: 3,
-    memberCount: 5,
-    taskCount: 42,
-    completedTasks: 28,
-    updatedAt: new Date(Date.now() - 1000 * 60 * 30).toISOString(),
-  },
-  {
-    id: "p2",
-    name: "Mobile App",
-    slug: "mobile-app",
-    description: "iOS and Android native applications",
-    color: "#00b894",
-    boardCount: 2,
-    memberCount: 4,
-    taskCount: 36,
-    completedTasks: 12,
-    updatedAt: new Date(Date.now() - 1000 * 60 * 60 * 2).toISOString(),
-  },
-  {
-    id: "p3",
-    name: "API Services",
-    slug: "api-services",
-    description: "Backend API and microservices",
-    color: "#e17055",
-    boardCount: 2,
-    memberCount: 3,
-    taskCount: 28,
-    completedTasks: 20,
-    updatedAt: new Date(Date.now() - 1000 * 60 * 60 * 6).toISOString(),
-  },
-  {
-    id: "p4",
-    name: "Design System",
-    slug: "design-system",
-    description: "Shared UI components and design tokens",
-    color: "#fdcb6e",
-    boardCount: 1,
-    memberCount: 2,
-    taskCount: 15,
-    completedTasks: 10,
-    updatedAt: new Date(Date.now() - 1000 * 60 * 60 * 24).toISOString(),
-  },
-];
-
-interface TeamMember {
-  id: string;
-  name: string;
-  email: string;
-  role: string;
-  avatarUrl?: string;
-}
-
-const MOCK_MEMBERS: TeamMember[] = [
-  { id: "m1", name: "Alex Johnson", email: "alex@example.com", role: "Owner" },
-  { id: "m2", name: "Sarah Kim", email: "sarah@example.com", role: "Admin" },
-  { id: "m3", name: "Mike Chen", email: "mike@example.com", role: "Member" },
-  { id: "m4", name: "Emily Davis", email: "emily@example.com", role: "Member" },
-  { id: "m5", name: "James Wilson", email: "james@example.com", role: "Member" },
-];
-
-export default function WorkspaceOverviewPage() {
-  const params = useParams();
-  const workspaceSlug = params.workspaceSlug as string;
+  const stats = data && [
+    { label: 'Tasks', value: data.counts.tasks, icon: CheckCircle2 },
+    { label: 'In progress', value: data.counts.inProgress, icon: Clock },
+    { label: 'Done in 7 days', value: data.counts.completedThisWeek, icon: TrendingUp },
+    { label: 'Projects', value: data.counts.projects, icon: FolderKanban },
+  ];
 
   return (
-    <motion.div
-      className="space-y-6 p-6"
-      variants={containerVariants}
-      initial="initial"
-      animate="animate"
-    >
-      {/* Header */}
-      <motion.div variants={itemVariants} className="flex items-center justify-between">
-        <div>
-          <h1 className="text-2xl font-bold tracking-tight">Workspace Overview</h1>
-          <p className="text-muted-foreground">
-            Manage your projects, boards, and team all in one place.
-          </p>
-        </div>
-        <div className="flex items-center gap-2">
-          <Button variant="outline">
-            <Users className="mr-2 h-4 w-4" />
-            Invite
-          </Button>
-          <Button>
-            <Plus className="mr-2 h-4 w-4" />
-            New Project
-          </Button>
-        </div>
-      </motion.div>
+    <div className="space-y-6 p-4 sm:p-6">
+      <PageHeader title={name} text="What is happening across your workspace.">
+        <Button asChild>
+          <Link href={`/${slug}/projects`}>Open projects</Link>
+        </Button>
+      </PageHeader>
 
-      {/* Projects grid */}
-      <motion.div variants={itemVariants}>
-        <div className="mb-4 flex items-center justify-between">
-          <h2 className="text-lg font-semibold">Projects</h2>
-          <Link
-            href={`/${workspaceSlug}/projects`}
-            className="flex items-center gap-1 text-sm text-primary hover:underline"
-          >
-            View all
-            <ArrowRight className="h-3 w-3" />
-          </Link>
-        </div>
-        <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-          {MOCK_PROJECTS.map((project) => {
-            const progressPercent = Math.round(
-              (project.completedTasks / project.taskCount) * 100
-            );
-            return (
-              <Card
-                key={project.id}
-                className="cursor-pointer transition-all duration-150 hover:shadow-md hover:border-primary/30"
-              >
-                <CardHeader className="pb-3">
-                  <div className="flex items-start justify-between">
-                    <div className="flex items-center gap-2">
-                      <div
-                        className="h-3 w-3 rounded-sm"
-                        style={{ backgroundColor: project.color }}
-                      />
-                      <CardTitle className="text-sm">{project.name}</CardTitle>
-                    </div>
-                    <Button variant="ghost" size="icon" className="h-7 w-7 -mr-2">
-                      <MoreHorizontal className="h-4 w-4" />
-                    </Button>
-                  </div>
-                  <CardDescription className="text-xs line-clamp-2">
-                    {project.description}
-                  </CardDescription>
-                </CardHeader>
-                <CardContent className="space-y-3">
-                  {/* Progress bar */}
-                  <div>
-                    <div className="mb-1 flex items-center justify-between text-xs text-muted-foreground">
-                      <span>Progress</span>
-                      <span>{progressPercent}%</span>
-                    </div>
-                    <div className="h-1.5 w-full rounded-full bg-muted">
-                      <div
-                        className="h-1.5 rounded-full transition-all duration-300"
-                        style={{
-                          width: `${progressPercent}%`,
-                          backgroundColor: project.color,
-                        }}
-                      />
-                    </div>
-                  </div>
+      {!stats && <LoadingCards />}
+      {stats && (
+        <dl className="grid grid-cols-2 gap-4 lg:grid-cols-4">
+          {stats.map(({ label, value, icon: Icon }) => (
+            <Card key={label} className="p-4 sm:p-6">
+              <dt className="text-muted-foreground flex items-center justify-between text-sm font-medium">
+                {label}
+                <Icon className="h-4 w-4" />
+              </dt>
+              <dd className="mt-2 text-2xl font-bold">{value}</dd>
+            </Card>
+          ))}
+        </dl>
+      )}
 
-                  <div className="flex items-center justify-between text-xs text-muted-foreground">
-                    <div className="flex items-center gap-3">
-                      <span className="flex items-center gap-1">
-                        <Columns3 className="h-3 w-3" />
-                        {project.boardCount}
-                      </span>
-                      <span className="flex items-center gap-1">
-                        <Users className="h-3 w-3" />
-                        {project.memberCount}
-                      </span>
-                    </div>
-                    <span className="flex items-center gap-1">
-                      <Clock className="h-3 w-3" />
-                      {formatRelativeTime(project.updatedAt)}
-                    </span>
-                  </div>
-                </CardContent>
-              </Card>
-            );
-          })}
-        </div>
-      </motion.div>
-
-      {/* Team members */}
-      <motion.div variants={itemVariants}>
-        <Card>
-          <CardHeader className="flex flex-row items-center justify-between">
-            <CardTitle className="text-base">Team Members</CardTitle>
-            <Link
-              href={`/${workspaceSlug}/settings/members`}
-              className="text-sm text-primary hover:underline"
-            >
-              Manage
-            </Link>
-          </CardHeader>
-          <CardContent>
-            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-              {MOCK_MEMBERS.map((member) => (
-                <div
-                  key={member.id}
-                  className="flex items-center gap-3 rounded-lg border p-3"
+      {data && (
+        <div className="grid items-start gap-6 lg:grid-cols-5">
+          <Card className={showActivity ? 'lg:col-span-3' : 'lg:col-span-5'}>
+            <CardHeader>
+              <CardTitle className="text-base">Recently changed tasks</CardTitle>
+            </CardHeader>
+            <CardContent className="p-0">
+              {data.recentTasks.length === 0 && (
+                <p className="text-muted-foreground px-6 pb-6 text-sm">
+                  No tasks yet. Create a project and a board to add some.
+                </p>
+              )}
+              {data.recentTasks.map((task) => (
+                <Link
+                  key={task.id}
+                  href={`/${slug}/boards/${task.boardId}?task=${task.id}`}
+                  className="hover:bg-accent/50 flex items-center gap-3 border-t px-4 py-3 sm:px-6"
                 >
-                  <Avatar className="h-9 w-9">
-                    <AvatarImage src={member.avatarUrl} />
-                    <AvatarFallback className="text-xs">
-                      {getInitials(member.name)}
-                    </AvatarFallback>
-                  </Avatar>
-                  <div className="min-w-0 flex-1">
-                    <p className="truncate text-sm font-medium">{member.name}</p>
-                    <p className="truncate text-xs text-muted-foreground">{member.email}</p>
-                  </div>
-                  <Badge variant="secondary" className="text-xs">
-                    {member.role}
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-sm font-medium">{task.title}</span>
+                    <span className="mt-1 flex items-center gap-2">
+                      <PriorityBadge priority={task.priority} />
+                      <span className="text-muted-foreground truncate text-xs">
+                        {task.boardName}
+                      </span>
+                    </span>
+                  </span>
+                  <Badge variant="outline" className="shrink-0">
+                    {STATUSES[task.status]}
                   </Badge>
-                </div>
+                  {task.assignee && <PersonAvatar person={task.assignee} className="h-6 w-6" />}
+                  <span className="text-muted-foreground hidden text-xs whitespace-nowrap sm:inline">
+                    {formatRelativeTime(task.updatedAt)}
+                  </span>
+                </Link>
               ))}
-            </div>
-          </CardContent>
-        </Card>
-      </motion.div>
-    </motion.div>
+            </CardContent>
+          </Card>
+
+          {showActivity && (
+            <Card className="lg:col-span-2">
+              <CardHeader>
+                <CardTitle className="text-base">Recent activity</CardTitle>
+              </CardHeader>
+              <CardContent className="space-y-4">
+                {activity?.length === 0 && (
+                  <p className="text-muted-foreground text-sm">Nothing has happened yet.</p>
+                )}
+                {activity?.map((entry) => (
+                  <div key={entry.id} className="flex gap-3">
+                    <PersonAvatar person={entry.user} className="h-7 w-7" />
+                    <div className="min-w-0">
+                      <p className="text-sm">
+                        <span className="font-medium">{entry.user.name}</span>{' '}
+                        <span className="text-muted-foreground">{describe(entry)}</span>
+                      </p>
+                      <p className="text-muted-foreground text-xs">
+                        {formatRelativeTime(entry.timestamp)}
+                      </p>
+                    </div>
+                  </div>
+                ))}
+              </CardContent>
+            </Card>
+          )}
+        </div>
+      )}
+    </div>
   );
+}
+
+function describe({ action, entityType, after }: AuditLogDto): string {
+  if (entityType === 'ai') return 'asked a question';
+  const title = after?.['title'] ?? after?.['name'];
+  const kind = entityType.replace('_', ' ');
+  return `${action} ${kind}${typeof title === 'string' ? ` "${title}"` : ''}`;
 }

@@ -1,11 +1,9 @@
-"use client";
+'use client';
 
-import { useForm } from "react-hook-form";
-import { zodResolver } from "@hookform/resolvers/zod";
-import { z } from "zod";
-import { Loader2 } from "lucide-react";
-import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
+import type { ColumnDto, Priority, TaskCardDto } from '@notch/shared/types';
+import { useState, type FormEvent } from 'react';
+import { PRIORITIES } from '@/components/priority';
+import { Button } from '@/components/ui/button';
 import {
   Dialog,
   DialogContent,
@@ -13,148 +11,95 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
-} from "@/components/ui/dialog";
+} from '@/components/ui/dialog';
+import { Input } from '@/components/ui/input';
 import {
   Select,
   SelectContent,
   SelectItem,
   SelectTrigger,
   SelectValue,
-} from "@/components/ui/select";
-import type { TaskCard } from "./kanban-board";
-
-const addTaskSchema = z.object({
-  title: z.string().min(1, "Title is required").max(200),
-  description: z.string().max(2000).optional(),
-  priority: z.enum(["low", "medium", "high", "urgent"]),
-});
-
-type AddTaskFormData = z.infer<typeof addTaskSchema>;
-
-interface AddTaskDialogProps {
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
-  onSubmit: (task: Omit<TaskCard, "id" | "order">) => void;
-  columnName: string;
-}
+} from '@/components/ui/select';
+import { useAction, useWorkspace } from '@/hooks/use-workspace';
+import { api } from '@/lib/api';
 
 export function AddTaskDialog({
-  open,
-  onOpenChange,
-  onSubmit,
-  columnName,
-}: AddTaskDialogProps) {
-  const {
-    register,
-    handleSubmit,
-    setValue,
-    watch,
-    reset,
-    formState: { errors, isSubmitting },
-  } = useForm<AddTaskFormData>({
-    resolver: zodResolver(addTaskSchema),
-    defaultValues: {
-      priority: "medium",
-    },
+  column,
+  boardId,
+  close,
+}: {
+  column: ColumnDto;
+  boardId: string;
+  close: () => void;
+}) {
+  const { path, key } = useWorkspace();
+  const [priority, setPriority] = useState<Priority>('medium');
+  const create = useAction((input: object) => api.post<TaskCardDto>(`${path}/tasks`, input), {
+    refresh: [key('board', boardId), key('projects')],
+    onSuccess: close,
+    onError: () => undefined, // shown in the form
   });
 
-  const currentPriority = watch("priority");
-
-  async function handleFormSubmit(data: AddTaskFormData) {
-    const task: Omit<TaskCard, "id" | "order"> = {
-      title: data.title,
-      description: data.description ?? "",
-      priority: data.priority,
-      labels: [],
-      assignee: null,
-      dueDate: null,
-      commentCount: 0,
-      subtaskCount: 0,
-      subtaskCompleted: 0,
-    };
-
-    onSubmit(task);
-    reset();
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = Object.fromEntries(new FormData(event.currentTarget));
+    create.mutate({ ...form, priority, columnId: column.id });
   }
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open onOpenChange={close}>
       <DialogContent data-testid="add-task-dialog">
         <DialogHeader>
-          <DialogTitle>Add Task</DialogTitle>
-          <DialogDescription>
-            Create a new task in the &quot;{columnName}&quot; column.
-          </DialogDescription>
+          <DialogTitle>New task</DialogTitle>
+          <DialogDescription>It goes to the end of “{column.name}”.</DialogDescription>
         </DialogHeader>
-        <form onSubmit={handleSubmit(handleFormSubmit)} className="space-y-4">
+        <form onSubmit={submit} className="space-y-4">
           <div className="space-y-2">
             <label htmlFor="task-title" className="text-sm font-medium">
               Title
             </label>
-            <Input
-              id="task-title"
-              placeholder="What needs to be done?"
-              autoFocus
-              data-testid="add-task-title-input"
-              {...register("title")}
-            />
-            {errors.title && (
-              <p className="text-xs text-destructive">{errors.title.message}</p>
-            )}
+            <Input id="task-title" name="title" required maxLength={200} autoFocus />
           </div>
-
           <div className="space-y-2">
-            <label htmlFor="task-desc" className="text-sm font-medium">
+            <label htmlFor="task-description" className="text-sm font-medium">
               Description
             </label>
-            <Input
-              id="task-desc"
-              placeholder="Add a description..."
-              data-testid="add-task-description-input"
-              {...register("description")}
+            <textarea
+              id="task-description"
+              name="description"
+              maxLength={10000}
+              rows={3}
+              className="border-input w-full rounded-md border bg-transparent px-3 py-2 text-sm"
             />
           </div>
-
           <div className="space-y-2">
-            <label className="text-sm font-medium">Priority</label>
-            <Select
-              value={currentPriority}
-              onValueChange={(value: "low" | "medium" | "high" | "urgent") =>
-                setValue("priority", value)
-              }
-            >
-              <SelectTrigger data-testid="add-task-priority-select">
-                <SelectValue placeholder="Select priority" />
+            <label htmlFor="task-priority" className="text-sm font-medium">
+              Priority
+            </label>
+            <Select value={priority} onValueChange={(v) => setPriority(v as Priority)}>
+              <SelectTrigger id="task-priority">
+                <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="low">Low</SelectItem>
-                <SelectItem value="medium">Medium</SelectItem>
-                <SelectItem value="high">High</SelectItem>
-                <SelectItem value="urgent">Urgent</SelectItem>
+                {Object.entries(PRIORITIES).map(([value, { label }]) => (
+                  <SelectItem key={value} value={value}>
+                    {label}
+                  </SelectItem>
+                ))}
               </SelectContent>
             </Select>
           </div>
-
+          {create.error && (
+            <p role="alert" className="text-destructive text-sm">
+              {create.error.message}
+            </p>
+          )}
           <DialogFooter>
-            <Button
-              type="button"
-              variant="outline"
-              onClick={() => {
-                reset();
-                onOpenChange(false);
-              }}
-            >
+            <Button type="button" variant="outline" onClick={close}>
               Cancel
             </Button>
-            <Button type="submit" disabled={isSubmitting} data-testid="add-task-submit">
-              {isSubmitting ? (
-                <>
-                  <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                  Creating...
-                </>
-              ) : (
-                "Create Task"
-              )}
+            <Button type="submit" disabled={create.isPending} data-testid="add-task-submit">
+              Create task
             </Button>
           </DialogFooter>
         </form>
