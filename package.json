@@ -20,7 +20,7 @@
     "db:migrate": "pnpm --filter @notch/api db:migrate",
     "db:seed": "pnpm --filter @notch/api db:seed",
     "db:studio": "pnpm --filter @notch/api db:studio",
-    "docker:up": "docker compose -f infra/docker-compose.yml up -d",
+    "docker:up": "docker compose -f infra/docker-compose.yml up -d --wait",
     "docker:down": "docker compose -f infra/docker-compose.yml down",
     "clean": "turbo clean && rm -rf node_modules",
     "test:integration": "turbo test:integration"

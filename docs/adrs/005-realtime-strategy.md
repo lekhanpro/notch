@@ -4,6 +4,9 @@
 
 Accepted
 
+> **What was built.** This record predates the code, and its samples are design sketches. Implemented inside the API process rather than as a separate server. Events carry ids only.
+> See [architecture.md](../architecture.md) for the current state.
+
 ## Context
 
 Notch requires realtime features for a collaborative task management experience:

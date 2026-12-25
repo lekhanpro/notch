@@ -4,6 +4,9 @@
 
 Accepted
 
+> **What was built.** This record predates the code, and its samples are design sketches. The shared-database model is implemented as migrations, with a separate database role for the API. The dedicated-database option is not.
+> See [architecture.md](../architecture.md) for the current state.
+
 ## Context
 
 Notch is a multi-tenant SaaS platform where hundreds to thousands of workspaces (tenants) coexist on the same infrastructure. Each workspace contains sensitive project data, task details, comments, and file attachments that must be invisible to other workspaces.

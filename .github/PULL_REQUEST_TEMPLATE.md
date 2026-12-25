@@ -42,7 +42,6 @@ Closes #
 - [ ] I have added unit tests that prove my fix/feature works
 - [ ] I have added integration tests where applicable
 - [ ] New and existing unit tests pass locally
-- [ ] Code coverage for new code is at least 80%
 
 ### Security & Tenant Isolation
 
@@ -54,8 +53,7 @@ Closes #
 
 ### Data & Migrations
 
-- [ ] Database migrations are reversible (down migration exists)
-- [ ] Migrations have been tested against a copy of staging data
+- [ ] Migrations have been tested on a database with data
 - [ ] Audit log entries are emitted for all new mutations
 - [ ] No breaking changes to existing API contracts (or versioned appropriately)
 
@@ -63,7 +61,6 @@ Closes #
 
 - [ ] New queries have been analyzed with EXPLAIN and have appropriate indexes
 - [ ] No N+1 query patterns introduced
-- [ ] API response time is within SLA (p95 < 200ms reads, < 500ms writes)
 
 ## Deployment Notes
 

@@ -1,328 +1,88 @@
-# Notch - System Architecture
-
-## Table of Contents
-
-1. [System Overview](#system-overview)
-2. [Multi-Tenant Isolation Layers](#multi-tenant-isolation-layers)
-3. [Data Flows](#data-flows)
-4. [Threat Model](#threat-model)
-5. [Tech Stack Justification](#tech-stack-justification)
-
----
-
-## System Overview
+# Architecture
 
 ```
-                          +------------------+
-                          |    CDN / Edge    |
-                          | (Cloudflare/CF)  |
-                          +--------+---------+
-                                   |
-                                   v
-                          +------------------+
-                          |   Next.js 14     |
-                          |   (Frontend)     |
-                          |   SSR + SPA      |
-                          +--------+---------+
-                                   |
-                          HTTPS / REST + WS
-                                   |
-                    +--------------+--------------+
-                    |                             |
-                    v                             v
-          +------------------+          +------------------+
-          |   NestJS API     |          |   Socket.IO      |
-          |   (REST + Auth)  |          |   (Realtime)     |
-          |   Port 3001      |          |   Port 3002      |
-          +--+----+----+--+--+          +----+--------+----+
-             |    |    |  |                  |        |
-             |    |    |  +--------+    +----+        |
-             |    |    |           |    |             |
-             v    |    v           v    v             v
-    +--------+    | +--------+ +----------+   +-----------+
-    | Postgres|   | | Redis  | | BullMQ   |   | Redis     |
-    | 16      |   | | Cache  | | Workers  |   | Pub/Sub   |
-    | + RLS   |   | | 7.x    | | (Jobs)   |   | (Rooms)   |
-    | +pgvec  |   | +--------+ +----------+   +-----------+
-    +---------+   |
-                  v
-          +------------------+
-          |   Stripe API     |
-          |   (Billing)      |
-          +------------------+
+Browser ── HTTP ──> Next.js (apps/web) ── /api/* ──> NestJS (apps/api) ──> PostgreSQL + pgvector
+   │                                                   │        │
+   └──────────────── WebSocket /ws ────────────────────┘        ├──> Redis (sessions, Socket.IO relay)
+                                                                └──> optional: SMTP, Stripe, OpenAI,
+                                                                     Google and GitHub sign-in
 ```
 
-### Component Responsibilities
+The browser loads pages and calls the API through one origin: Next.js forwards `/api` to NestJS,
+so the session cookie is first-party. Only the WebSocket goes to the API directly.
 
-| Component       | Responsibility                                                    |
-| --------------- | ----------------------------------------------------------------- |
-| Next.js 14      | SSR landing pages, SPA dashboard, API route proxying              |
-| NestJS API      | REST endpoints, auth, RBAC enforcement, business logic            |
-| Socket.IO       | Realtime task updates, presence, live cursors, typing indicators  |
-| PostgreSQL 16   | Primary data store, RLS tenant isolation, pgvector for embeddings |
-| Redis 7         | Session store, cache layer, Socket.IO adapter, BullMQ backend    |
-| BullMQ Workers  | Email delivery, webhook processing, AI embedding generation       |
-| Stripe          | Subscription billing, usage metering, customer portal             |
+`packages/shared` holds what both sides must agree on: roles and permissions, plan limits, request
+schemas and response types.
 
----
+## Tenant isolation
 
-## Multi-Tenant Isolation Layers
+A tenant is a workspace. Several independent checks stand between two workspaces:
 
-Notch enforces tenant isolation at four distinct layers. A breach at any single layer does not compromise tenant data because the remaining layers continue to enforce boundaries.
+1. **Access guard** (`common/access/access.guard.ts`). It is global and closed by default. A route
+   needs a session unless it is marked `@Public()`. A route with `:workspaceId` also needs
+   membership and must declare a permission; one that forgets to fails on every request.
+2. **Queries** filter by `workspaceId` themselves.
+3. **Row level security.** Every table with a `workspace_id` has a policy that compares it with
+   `app.workspace_id`, which `PrismaService.withTenant()` sets for one transaction. Unset, it
+   matches no row.
+4. **Foreign keys** between tenant tables include `workspace_id`, so a task cannot point to a
+   column of another workspace, not even through the owner role.
 
-```
-  Layer 1: Database (PostgreSQL RLS)
-  +-------------------------------------------------------------+
-  | Every tenant-scoped table has workspace_id column            |
-  | RLS policy: workspace_id = current_setting('app.workspace_id') |
-  | SET LOCAL app.workspace_id = '<uuid>' per transaction        |
-  +-------------------------------------------------------------+
-          |
-  Layer 2: Application Middleware
-  +-------------------------------------------------------------+
-  | TenantGuard middleware extracts workspace from session/token |
-  | Validates user membership in workspace before proceeding     |
-  | Sets Prisma $executeRaw SET LOCAL for every DB call          |
-  +-------------------------------------------------------------+
-          |
-  Layer 3: Cache Namespace
-  +-------------------------------------------------------------+
-  | Redis keys prefixed: notch:{workspace_id}:{resource}:{id}   |
-  | Cache invalidation scoped to workspace namespace             |
-  | No cross-workspace cache pollution possible                  |
-  +-------------------------------------------------------------+
-          |
-  Layer 4: Vector Store Namespace
-  +-------------------------------------------------------------+
-  | pgvector embeddings include workspace_id in WHERE clause     |
-  | Similarity search always filters by workspace_id first       |
-  | Index: HNSW on (workspace_id, embedding) for partition scan  |
-  +-------------------------------------------------------------+
-```
+Row level security does not apply to superusers, to roles with `BYPASSRLS` or to table owners.
+There are therefore two roles: `notch` owns the schema and runs migrations, and `notch_app`, which
+the API signs in as, owns nothing. **The API refuses to start** if its role is exempt or if a table
+with `workspace_id` has no policy.
 
-### Isolation Verification
+A few reads happen before a workspace is known. They have narrow policies of their own: your own
+memberships and workspaces, open invites for your verified address, and the billing customer of a
+verified Stripe event.
 
-Every CI pipeline run executes the `tenant-isolation.test.ts` integration test suite which:
+`users`, `oauth_accounts`, `magic_link_tokens` and `processed_webhook_events` belong to no
+workspace and are guarded by the code alone.
 
-1. Creates two workspaces with separate data
-2. Queries as Workspace A and asserts zero rows from Workspace B
-3. Attempts cross-tenant mutations and asserts rejection
-4. Validates cache keys are namespace-isolated
+### Adding a tenant table
 
----
+Give it `workspaceId` and reference its parents by `[workspaceId, id]` in `schema.prisma`. In the
+migration, grant access to `notch_app`, enable **and force** row level security, and add the
+`tenant_isolation` policy. If you forget the policy, the isolation tests fail and the API does not
+start.
 
-## Data Flows
+## Sessions and sign-in
 
-### Flow 1: Authentication
+- Sessions live in Redis; the cookie is `HttpOnly`, `SameSite=Lax` and `Secure` in production.
+  Signing in always creates a new session id.
+- Against CSRF, writes whose `Origin` is not `APP_URL` are refused, on top of `SameSite`.
+- `users.session_version` revokes all sessions of a user at once.
+- An address counts as verified after a magic link or a provider sign-in. If the account was
+  unverified until then, its password and sessions are dropped, because someone else may have
+  registered it. Invites can only be accepted with a verified address.
 
-```
-  Browser                Next.js              NestJS API           Postgres         Redis
-    |                      |                      |                   |               |
-    |-- POST /auth/login ->|                      |                   |               |
-    |                      |-- POST /api/auth  -->|                   |               |
-    |                      |                      |-- SELECT user --->|               |
-    |                      |                      |<-- user row ------|               |
-    |                      |                      |-- verify bcrypt   |               |
-    |                      |                      |-- create session ----------------->|
-    |                      |                      |<-- session_id --------------------|
-    |                      |<-- Set-Cookie -------|                   |               |
-    |<-- Set-Cookie -------|                      |                   |               |
-    |                      |                      |                   |               |
-    |-- GET /dashboard --->|                      |                   |               |
-    |                      |-- Cookie: sid ------>|                   |               |
-    |                      |                      |-- GET session ------------------>|
-    |                      |                      |<-- {user, workspace, roles} -----|
-    |                      |                      |-- SET LOCAL workspace_id         |
-    |                      |<-- workspace data ---|                   |               |
-    |<-- rendered page ----|                      |                   |               |
-```
+## Realtime
 
-**Key decisions:**
-- HTTP-only, Secure, SameSite=Lax cookies for session tokens
-- CSRF token in X-CSRF-Token header for all mutations
-- Sessions stored in Redis with 24h TTL, sliding window renewal
-- No JWT -- server-side sessions enable instant revocation
+Socket.IO reads the same session cookie. A socket follows one board at a time, after the same
+membership check as HTTP. Events only say that something changed; the browser then fetches it
+through the API. Room names start with the workspace id, and Redis relays events between API
+instances. Removing a member or signing out closes the sockets.
 
-### Flow 2: Task Creation + Realtime Broadcast
+## Billing
 
-```
-  Browser              NestJS API          Postgres        BullMQ          Socket.IO      Other Clients
-    |                      |                  |              |                |                |
-    |-- POST /tasks ------>|                  |              |                |                |
-    |                      |-- RBAC check     |              |                |                |
-    |                      |-- SET LOCAL wid  |              |                |                |
-    |                      |-- INSERT task -->|              |                |                |
-    |                      |<-- task row -----|              |                |                |
-    |                      |-- audit log ---->|              |                |                |
-    |                      |-- enqueue job ------------------>|               |                |
-    |                      |-- PUBLISH ---------------------------------------->|               |
-    |<-- 201 + task -------|                  |              |                |                |
-    |                      |                  |              |                |-- task.created ->|
-    |                      |                  |              |                |                |
-    |                      |                  |              |-- generate     |                |
-    |                      |                  |              |   embedding    |                |
-    |                      |                  |<--- UPSERT embedding --------|                |
-```
+`customer.subscription.*` events are the only thing that changes a plan. The event id is stored in
+the same transaction as the change, so an event applies once and a failed one can be retried. Events
+older than the last one applied are ignored. Plan limits are checked with the workspace row locked.
 
-**Key decisions:**
-- Synchronous: create task, write audit log, return response
-- Asynchronous: embedding generation, notification delivery
-- Socket.IO room = `workspace:{workspace_id}:board:{board_id}`
-- Only workspace members in the room receive broadcasts
+## Search and AI
 
-### Flow 3: Billing Entitlement Check
+Tasks and comments are copied to `document_chunks` in the transaction that changes them. Keyword
+search (PostgreSQL full text) always works. With `OPENAI_API_KEY`, embeddings are added in the
+background, and both rankings are merged by reciprocal rank fusion. With `OPENAI_CHAT_MODEL`, "Ask"
+sends the best ten hits of the workspace to the model; without it, it lists them. Every member who
+may use AI may read the whole workspace, so there is no narrower permission to apply.
 
-```
-  Browser              NestJS API          Redis Cache       Postgres        Stripe
-    |                      |                   |                |              |
-    |-- POST /tasks ------>|                   |                |              |
-    |                      |-- GET entitlement ->|              |              |
-    |                      |   key: notch:{wid}:entitlements    |              |
-    |                      |<-- cache HIT -----|                |              |
-    |                      |-- check task_limit |               |              |
-    |                      |   (current < max)  |               |              |
-    |                      |-- proceed -------->|               |              |
-    |                      |                   |                |              |
-    |   --- ON CACHE MISS ---                  |                |              |
-    |                      |-- SELECT subscription ------------>|              |
-    |                      |<-- subscription row ---------------|              |
-    |                      |-- SET entitlements ->|             |              |
-    |                      |   TTL: 300s       |                |              |
-    |                      |                   |                |              |
-    |   --- ON STRIPE WEBHOOK ---              |                |              |
-    |                      |<------- subscription.updated ------|--------------|
-    |                      |-- verify signature |               |              |
-    |                      |-- idempotency check (event_id) -->|              |
-    |                      |-- UPDATE subscription ------------>|              |
-    |                      |-- INVALIDATE cache ->|             |              |
-```
+## Known limits
 
-**Key decisions:**
-- Entitlements cached in Redis with 5-minute TTL
-- Stripe webhooks invalidate cache immediately
-- Webhook handlers are idempotent via event_id deduplication table
-- Billing state machine: trialing -> active -> past_due -> canceled
-
-### Flow 4: RAG Pipeline (AI Search)
-
-```
-  Browser              NestJS API          Postgres (pgvector)      BullMQ (embedding)
-    |                      |                      |                        |
-    |-- POST /ai/search -->|                      |                        |
-    |   { query: "..." }   |                      |                        |
-    |                      |-- RBAC check         |                        |
-    |                      |-- generate query     |                        |
-    |                      |   embedding (OpenAI) |                        |
-    |                      |                      |                        |
-    |                      |-- Hybrid Search:     |                        |
-    |                      |   1. Vector similarity                        |
-    |                      |      WHERE workspace_id = :wid                |
-    |                      |      ORDER BY embedding <=> :query_vec        |
-    |                      |   2. Full-text search                         |
-    |                      |      WHERE workspace_id = :wid                |
-    |                      |      AND to_tsvector(content) @@ query        |
-    |                      |   3. RRF merge scores |                       |
-    |                      |<-- ranked results ----|                        |
-    |                      |                      |                        |
-    |                      |-- Filter by RBAC:    |                        |
-    |                      |   Remove results user|                        |
-    |                      |   cannot access       |                        |
-    |                      |                      |                        |
-    |<-- search results ---|                      |                        |
-    |                      |                      |                        |
-    |   --- BACKGROUND INDEXING ---               |                        |
-    |                      |                      |<-- task.created event --|
-    |                      |                      |    generate embedding   |
-    |                      |                      |    UPSERT into vectors  |
-```
-
-**Key decisions:**
-- Hybrid search: pgvector cosine similarity + PostgreSQL full-text search
-- Reciprocal Rank Fusion (RRF) to merge vector and keyword scores
-- All vector queries include `WHERE workspace_id = :wid` (RLS enforced)
-- Post-retrieval RBAC filter removes results the user lacks permission to view
-- Embeddings generated asynchronously via BullMQ on task/comment creation
-
----
-
-## Threat Model
-
-### Top 5 Risks and Mitigations
-
-| # | Threat                     | Attack Vector                                                    | Impact   | Mitigation                                                                                                               |
-|---|----------------------------|------------------------------------------------------------------|----------|--------------------------------------------------------------------------------------------------------------------------|
-| 1 | **RLS Bypass**             | SQL injection or failure to SET LOCAL workspace_id               | Critical | Parameterized queries only (Prisma). Middleware always sets workspace_id. Integration tests verify isolation every CI run. DB user has no BYPASSRLS privilege. |
-| 2 | **IDOR (Insecure Direct Object Reference)** | Guessing or enumerating resource UUIDs across workspaces | High     | RLS prevents cross-tenant reads at DB layer. Application-layer ownership checks on all endpoints. UUIDs are v4 (non-sequential). |
-| 3 | **XSS (Cross-Site Scripting)** | Stored XSS in task descriptions, comments, or custom fields  | High     | Server-side HTML sanitization with DOMPurify on all user-generated content. CSP headers with strict nonce-based policy. React auto-escapes by default. |
-| 4 | **Webhook Replay Attack**  | Replaying captured Stripe webhook payloads                       | Medium   | Stripe signature verification on every webhook. Event ID idempotency table rejects duplicates. Timestamp tolerance window of 300 seconds. |
-| 5 | **AI Data Leakage**        | LLM returning context from another tenant or unauthorized boards | Critical | Vector search always includes workspace_id filter. Post-retrieval RBAC filter. Never include raw DB content in LLM system prompts without filtering. Separate embedding namespaces per workspace. |
-
-### Additional Security Controls
-
-- **Rate Limiting**: Per-IP and per-workspace rate limits on all endpoints (express-rate-limit + Redis store)
-- **Input Validation**: Zod schemas validate every request body, query param, and path param
-- **Audit Trail**: Every mutation writes an immutable audit log entry with actor, action, before/after state
-- **Secrets Management**: Environment variables via Doppler/Vault; never committed to repo
-- **Dependency Scanning**: Dependabot + Snyk in CI pipeline
-- **CORS**: Strict origin allowlist; no wildcard origins
-
----
-
-## Tech Stack Justification
-
-| Category       | Choice                | Alternatives Considered     | Rationale                                                                                      |
-| -------------- | --------------------- | --------------------------- | ---------------------------------------------------------------------------------------------- |
-| Frontend       | Next.js 14 (App Router) | Remix, SvelteKit         | SSR for SEO landing pages, RSC for dashboard performance, massive ecosystem, Vercel deployment  |
-| API Framework  | NestJS                | Express, Fastify, tRPC      | Decorator-based DI, guards/interceptors for RBAC/audit, module system for team boundaries       |
-| Database       | PostgreSQL 16         | CockroachDB, MySQL          | RLS for multi-tenancy, pgvector for AI search, mature ecosystem, excellent Prisma support       |
-| ORM            | Prisma                | Drizzle, TypeORM, Kysely    | Type-safe queries, schema-as-code migrations, raw SQL escape hatch for RLS SET LOCAL            |
-| Cache/Pub-Sub  | Redis 7               | Memcached, KeyDB            | Unified solution for cache, sessions, Socket.IO adapter, BullMQ backend                        |
-| Realtime       | Socket.IO             | WebSocket raw, SSE, Ably    | Room abstraction, Redis adapter for horizontal scaling, automatic reconnection, broad browser support |
-| Background Jobs| BullMQ                | Agenda, pg-boss, Temporal   | Redis-backed (already in stack), reliable retry, rate limiting, dashboard UI                    |
-| Billing        | Stripe                | Paddle, Chargebee           | Industry standard, comprehensive webhook events, customer portal, usage-based billing support   |
-| AI Embeddings  | pgvector + OpenAI     | Pinecone, Weaviate, Qdrant  | Co-located with data (no network hop), RLS applies to vectors, lower operational complexity     |
-| Monorepo       | Turborepo + pnpm      | Nx, Lerna                   | Fast incremental builds, simple config, pnpm workspace protocol, remote caching                |
-| CI/CD          | GitHub Actions         | CircleCI, GitLab CI        | Native GitHub integration, matrix builds, service containers for integration tests              |
-| IaC            | Terraform + Docker    | Pulumi, CDK                 | Declarative, cloud-agnostic, large provider ecosystem, team familiarity                         |
-| Observability  | OpenTelemetry + Grafana | Datadog, New Relic        | Vendor-neutral, traces/metrics/logs unified, cost-effective at scale                            |
-
----
-
-## Deployment Architecture
-
-```
-  +------------------------------------------------------------------+
-  |                        Kubernetes Cluster                         |
-  |                                                                   |
-  |  +------------------+  +------------------+  +------------------+ |
-  |  | API Deployment   |  | Realtime Deploy  |  | Worker Deploy    | |
-  |  | replicas: 3      |  | replicas: 2      |  | replicas: 2      | |
-  |  | NestJS           |  | Socket.IO        |  | BullMQ           | |
-  |  +--------+---------+  +--------+---------+  +--------+---------+ |
-  |           |                      |                      |         |
-  |  +--------+----------------------+----------------------+---------+|
-  |  |                    Internal Network                            ||
-  |  +--------+----------------------+--------------------------------+|
-  |           |                      |                                 |
-  |  +--------+---------+  +--------+---------+                       |
-  |  | PostgreSQL 16    |  | Redis 7          |                       |
-  |  | (RDS / CloudNative|  | (ElastiCache /  |                       |
-  |  |  PG Operator)    |  |  Redis Operator) |                       |
-  |  +------------------+  +------------------+                       |
-  +------------------------------------------------------------------+
-           |
-  +--------+---------+
-  | Vercel / CDN     |
-  | Next.js Frontend |
-  +------------------+
-```
-
-### Scaling Strategy
-
-| Component  | Scaling Method              | Trigger Metric                    |
-| ---------- | --------------------------- | --------------------------------- |
-| API        | Horizontal pod autoscaler   | CPU > 70% or p95 latency > 200ms |
-| Realtime   | Horizontal + Redis adapter  | Connection count > 10K per pod    |
-| Workers    | Queue-based autoscaler      | Queue depth > 1000 messages       |
-| PostgreSQL | Read replicas + connection pooling (PgBouncer) | Query latency > 50ms |
-| Redis      | Redis Cluster (6+ nodes)    | Memory > 80% or ops/sec > 100K   |
+- No background job queue. Email and embeddings are sent from the API process. A failed embedding is
+  retried with the next change in the workspace; a failed email is only logged.
+- Rate limits are counted in memory, per API instance.
+- Vector search scans the workspace's chunks without an index.
+- Access is by workspace. `project_members` and `notification_preferences` exist in the schema but
+  nothing uses them yet.
