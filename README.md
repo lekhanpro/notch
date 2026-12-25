@@ -27,7 +27,7 @@ Turborepo.
 
 ## Run it
 
-You need Node.js 22.12 or newer, pnpm 9 and Docker.
+You need Node.js 22.12 or newer, pnpm 11 and Docker.
 
 ```bash
 git clone https://github.com/lekhanpro/notch.git
