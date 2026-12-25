@@ -90,7 +90,7 @@ function Palette({ close }: { close: () => void }) {
   const sources = ask.data?.sources ?? [];
 
   return (
-    <Command shouldFilter={false} label="Search">
+    <Command shouldFilter={false} label="Search" className="min-w-0">
       <div className="flex items-center border-b px-3 pr-10">
         <Search className="text-muted-foreground mr-2 h-4 w-4 shrink-0" />
         <Command.Input

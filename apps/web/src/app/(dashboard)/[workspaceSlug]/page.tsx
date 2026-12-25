@@ -63,7 +63,7 @@ export default function OverviewPage() {
       )}
 
       {data && (
-        <div className="grid items-start gap-6 lg:grid-cols-5">
+        <div className="grid grid-cols-1 items-start gap-6 lg:grid-cols-5">
           <Card className={showActivity ? 'lg:col-span-3' : 'lg:col-span-5'}>
             <CardHeader>
               <CardTitle className="text-base">Recently changed tasks</CardTitle>

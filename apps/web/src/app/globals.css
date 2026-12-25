@@ -1,5 +1,8 @@
 @import "tailwindcss";
 
+/* The theme is a class set by next-themes, not only the preference of the system. */
+@custom-variant dark (&:where(.dark, .dark *));
+
 @theme inline {
   --font-sans: var(--font-inter), ui-sans-serif, system-ui, sans-serif;
   --color-background: var(--background);
@@ -106,8 +109,10 @@ body {
 }
 
 /* Focus visible ring */
-*:focus-visible {
-  outline: 2px solid var(--ring);
-  outline-offset: 2px;
-  border-radius: 2px;
+@layer base {
+  *:focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: 2px;
+    border-radius: 2px;
+  }
 }

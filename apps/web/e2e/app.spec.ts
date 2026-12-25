@@ -135,9 +135,11 @@ test('no page is wider than the screen', async ({ page }) => {
   ]) {
     await page.goto(path);
     await expect(page.getByRole('heading').first()).toBeVisible();
-    const overflow = await page.evaluate(
-      () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
-    );
+    const overflow = await page.evaluate(() => {
+      // The pages scroll inside <main>, which hides overflow from the document.
+      const boxes = [document.documentElement, ...document.querySelectorAll('main')];
+      return Math.max(...boxes.map((box) => box.scrollWidth - box.clientWidth));
+    });
     expect({ path, overflow }).toEqual({ path, overflow: 0 });
   }
 });
