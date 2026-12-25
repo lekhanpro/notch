@@ -1,21 +1,19 @@
-version: "3.9"
-
 services:
   postgres:
-    image: pgvector/pgvector:pg16
+    image: pgvector/pgvector:pg18
     container_name: notch-postgres
     restart: unless-stopped
     ports:
-      - "5432:5432"
+      - '127.0.0.1:5432:5432'
     environment:
       POSTGRES_USER: notch
       POSTGRES_PASSWORD: notch
       POSTGRES_DB: notch
     volumes:
-      - postgres_data:/var/lib/postgresql/data
-      - ./init-db.sql:/docker-entrypoint-initdb.d/01-init.sql
+      - postgres18_data:/var/lib/postgresql
+      - ./init-db.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U notch"]
+      test: ['CMD-SHELL', 'pg_isready -U notch']
       interval: 5s
       timeout: 5s
       retries: 5
@@ -25,11 +23,11 @@ services:
     container_name: notch-redis
     restart: unless-stopped
     ports:
-      - "6379:6379"
+      - '127.0.0.1:6379:6379'
     volumes:
       - redis_data:/data
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ['CMD', 'redis-cli', 'ping']
       interval: 5s
       timeout: 5s
       retries: 5
@@ -39,8 +37,8 @@ services:
     container_name: notch-mailpit
     restart: unless-stopped
     ports:
-      - "1025:1025"  # SMTP
-      - "8025:8025"  # Web UI
+      - '127.0.0.1:1025:1025' # SMTP
+      - '127.0.0.1:8025:8025' # Web UI
     environment:
       MP_MAX_MESSAGES: 5000
       MP_DATABASE: /data/mailpit.db
@@ -48,6 +46,6 @@ services:
       - mailpit_data:/data
 
 volumes:
-  postgres_data:
+  postgres18_data:
   redis_data:
   mailpit_data:

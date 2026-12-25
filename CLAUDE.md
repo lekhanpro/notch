@@ -28,26 +28,28 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ---
 
 ## 1) Stack
-**Frontend:** Next.js (App Router), TypeScript, Tailwind, shadcn/ui, Framer Motion
-**Backend API:** NestJS (or Fastify) TypeScript
-**DB:** Postgres + Prisma (or Drizzle)
-**Realtime:** WebSockets (Socket.IO) + Redis pub/sub
-**Jobs:** BullMQ + Redis
-**Search:** Postgres FTS + pgvector (or external vector DB if configured)
-**Auth:** Cookie-based sessions + CSRF protection, OAuth (Google/GitHub) + email magic link (optional)
-**Observability:** OpenTelemetry (traces), structured logs (pino), metrics (prom-client)
+**Frontend:** Next.js 16 (App Router), TypeScript, Tailwind 4, shadcn-style components, TanStack Query
+**Backend API:** NestJS 12, TypeScript, zod schemas from `packages/shared`
+**DB:** PostgreSQL + pgvector, Prisma 7
+**Realtime:** Socket.IO inside the API, Redis adapter
+**Jobs:** none yet; see "Known limits" in `docs/architecture.md`
+**Search:** Postgres FTS + pgvector
+**Auth:** cookie sessions in Redis, Origin check against CSRF, password, magic link, Google, GitHub
+**Observability:** structured logs (pino)
 
 > If the actual repo stack differs, update this section FIRST and then follow it consistently.
 
 ---
 
 ## 2) Repo Structure
-- `/apps/web` — Next.js UI
-- `/apps/api` — API server
-- `/packages/shared` — shared types, utils, RBAC/entitlements, validation schemas
-- `/packages/ui` — reusable UI components (if needed)
-- `/infra` — docker-compose, local infra configs
-- `/docs` — ADRs, runbooks, architecture
+- `/apps/web` — Next.js UI, end-to-end tests in `e2e`
+- `/apps/api` — API server; `test` holds the integration tests
+- `/packages/shared` — roles, plan limits, validation schemas, API types
+- `/infra` — docker-compose for local development
+- `/docs` — architecture, API, ADRs, and the GitHub Pages site (`index.html`)
+
+How isolation works, and what a new tenant table needs: `docs/architecture.md`.
+Tenant data is only reachable through `PrismaService.withTenant()`.
 
 ---
 
@@ -87,12 +89,12 @@ Entities (all tenant-scoped unless noted):
 - Workspace selection determines `workspace_id` for each request.
 - The server MUST derive `workspace_id` from path param or subdomain + membership lookup.
 - NEVER trust a raw workspace id from client without membership verification.
-- If cookie sessions are used, implement CSRF tokens for state-changing requests.
+- State-changing requests from another Origin are refused (`common/same-origin.middleware.ts`).
 
 ---
 
 ## 6) RBAC Model
-Roles: Owner, Admin, Member, Guest (Business/Enterprise supports custom roles)
+Roles: Owner, Admin, Member, Guest
 
 Permissions are resource/action based, examples:
 - `project:create`, `project:read`, `project:update`, `project:delete`

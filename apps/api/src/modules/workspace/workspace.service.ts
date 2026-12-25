@@ -1,539 +1,394 @@
 import {
-  Injectable,
-  ConflictException,
-  NotFoundException,
-  ForbiddenException,
   BadRequestException,
-  Logger,
+  ConflictException,
+  ForbiddenException,
+  Injectable,
+  NotFoundException,
 } from '@nestjs/common';
-import { PrismaService } from '../../common/prisma/prisma.service';
-import { AuditService } from '../audit/audit.service';
-import { v4 as uuidv4 } from 'uuid';
-import type { PaginatedResponse } from '@notch/shared/types';
+import { randomUUID } from 'node:crypto';
+import { Feature } from '@notch/shared/entitlements';
+import { canChangeMember, Role } from '@notch/shared/rbac';
+import type {
+  CreateWorkspaceInput,
+  InviteMemberInput,
+  PaginationInput,
+  UpdateWorkspaceInput,
+} from '@notch/shared/validation';
+import type { Tenant } from '../../common/access/access.decorators';
+import { env } from '../../common/env';
+import { page } from '../../common/envelope.interceptor';
+import {
+  isUniqueViolation,
+  PrismaService,
+  setLocal,
+  type Tx,
+} from '../../common/prisma/prisma.service';
+import { audit } from '../audit/audit';
+import { assertEntitled, countSeats } from '../billing/entitlements';
+import { MailService } from '../mail/mail.service';
+import { RealtimeGateway } from '../realtime/realtime.gateway';
 
-interface CreateWorkspaceInput {
-  name: string;
-  slug: string;
-}
-
-interface UpdateWorkspaceInput {
-  name?: string;
-  slug?: string;
-  logoUrl?: string | null;
-}
-
-interface InviteMemberInput {
-  email: string;
-  role: string;
-}
+const INVITE_DAYS = 7;
+const person = { select: { id: true, name: true, avatarUrl: true } } as const;
+const personWithEmail = { select: { ...person.select, email: true } } as const;
 
 @Injectable()
 export class WorkspaceService {
-  private readonly logger = new Logger(WorkspaceService.name);
-
   constructor(
     private readonly prisma: PrismaService,
-    private readonly auditService: AuditService,
+    private readonly mail: MailService,
+    private readonly realtime: RealtimeGateway,
   ) {}
 
-  /**
-   * Create a new workspace. The creating user becomes the owner.
-   */
-  async create(userId: string, input: CreateWorkspaceInput): Promise<Record<string, unknown>> {
-    // Check slug uniqueness
-    const existing = await this.prisma.workspace.findUnique({
-      where: { slug: input.slug },
-    });
-
-    if (existing) {
-      throw new ConflictException({
-        code: 'SLUG_ALREADY_EXISTS',
-        message: `Workspace slug '${input.slug}' is already taken`,
+  /** Creates a workspace owned by the user. */
+  async create(userId: string, input: CreateWorkspaceInput) {
+    const id = randomUUID();
+    try {
+      return await this.prisma.withTenant(id, async (tx) => {
+        const workspace = await tx.workspace.create({ data: { id, ...input } });
+        await tx.workspaceMember.create({
+          data: { workspaceId: id, userId, role: Role.OWNER },
+        });
+        await audit(
+          tx,
+          { workspaceId: id, userId },
+          {
+            action: 'created',
+            entityType: 'workspace',
+            entityId: id,
+            after: input,
+          },
+        );
+        const { name, slug, plan } = workspace;
+        return { id, name, slug, plan, role: Role.OWNER };
       });
+    } catch (error) {
+      throw slugConflict(error);
     }
-
-    const workspaceId = uuidv4();
-
-    const workspace = await this.prisma.workspace.create({
-      data: {
-        id: workspaceId,
-        name: input.name,
-        slug: input.slug,
-        plan: 'free',
-        members: {
-          create: {
-            id: uuidv4(),
-            userId,
-            role: 'owner',
-          },
-        },
-      },
-      include: {
-        members: {
-          include: {
-            user: {
-              select: { id: true, email: true, name: true, avatarUrl: true },
-            },
-          },
-        },
-      },
-    });
-
-    await this.auditService.log({
-      workspaceId: workspace.id,
-      userId,
-      action: 'created',
-      entityType: 'workspace',
-      entityId: workspace.id,
-      after: { name: workspace.name, slug: workspace.slug, plan: workspace.plan },
-    });
-
-    this.logger.log(`Workspace created: ${workspace.slug} by user ${userId}`);
-
-    return {
-      id: workspace.id,
-      name: workspace.name,
-      slug: workspace.slug,
-      logoUrl: workspace.logoUrl,
-      plan: workspace.plan,
-      members: workspace.members.map((m) => ({
-        id: m.id,
-        userId: m.userId,
-        role: m.role,
-        user: m.user,
-      })),
-      createdAt: workspace.createdAt,
-      updatedAt: workspace.updatedAt,
-    };
   }
 
-  /**
-   * Get a workspace by ID.
-   */
-  async getById(workspaceId: string): Promise<Record<string, unknown>> {
-    const workspace = await this.prisma.workspace.findFirst({
-      where: { id: workspaceId, deletedAt: null },
-      include: {
-        _count: {
-          select: {
-            members: true,
-            projects: true,
-          },
-        },
-      },
-    });
-
-    if (!workspace) {
-      throw new NotFoundException({
-        code: 'WORKSPACE_NOT_FOUND',
-        message: 'Workspace not found',
-      });
-    }
-
-    return {
-      id: workspace.id,
-      name: workspace.name,
-      slug: workspace.slug,
-      logoUrl: workspace.logoUrl,
-      plan: workspace.plan,
-      memberCount: workspace._count.members,
-      projectCount: workspace._count.projects,
-      createdAt: workspace.createdAt,
-      updatedAt: workspace.updatedAt,
-    };
-  }
-
-  /**
-   * List all workspaces the user is a member of, with pagination.
-   */
-  async listForUser(
-    userId: string,
-    page: number,
-    limit: number,
-  ): Promise<PaginatedResponse<Record<string, unknown>>> {
-    const skip = (page - 1) * limit;
-
-    const [memberships, total] = await Promise.all([
-      this.prisma.workspaceMember.findMany({
+  async listForUser(userId: string) {
+    const memberships = await this.prisma.withUser(userId, (tx) =>
+      tx.workspaceMember.findMany({
         where: { userId, workspace: { deletedAt: null } },
-        include: {
-          workspace: {
-            include: {
-              _count: {
-                select: { members: true, projects: true },
-              },
-            },
-          },
+        orderBy: { createdAt: 'asc' },
+        select: {
+          role: true,
+          workspace: { select: { id: true, name: true, slug: true, plan: true } },
         },
-        skip,
-        take: limit,
-        orderBy: { createdAt: 'desc' },
       }),
-      this.prisma.workspaceMember.count({
-        where: { userId, workspace: { deletedAt: null } },
-      }),
-    ]);
-
-    return {
-      data: memberships.map((m) => ({
-        id: m.workspace.id,
-        name: m.workspace.name,
-        slug: m.workspace.slug,
-        logoUrl: m.workspace.logoUrl,
-        plan: m.workspace.plan,
-        role: m.role,
-        memberCount: m.workspace._count.members,
-        projectCount: m.workspace._count.projects,
-        createdAt: m.workspace.createdAt,
-        updatedAt: m.workspace.updatedAt,
-      })),
-      meta: {
-        total,
-        page,
-        limit,
-        totalPages: Math.ceil(total / limit),
-      },
-    };
+    );
+    return memberships.map((m) => ({ ...m.workspace, role: m.role }));
   }
 
-  /**
-   * Update a workspace.
-   */
-  async update(
-    workspaceId: string,
-    userId: string,
-    input: UpdateWorkspaceInput,
-  ): Promise<Record<string, unknown>> {
-    const workspace = await this.prisma.workspace.findFirst({
-      where: { id: workspaceId, deletedAt: null },
+  async overview({ workspaceId }: Tenant) {
+    const weekAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
+    return this.prisma.withTenant(workspaceId, async (tx) => {
+      const live = { workspaceId, deletedAt: null };
+      const recent = await tx.task.findMany({
+        where: live,
+        orderBy: { updatedAt: 'desc' },
+        take: 8,
+        select: {
+          id: true,
+          title: true,
+          priority: true,
+          status: true,
+          boardId: true,
+          updatedAt: true,
+          board: { select: { name: true } },
+          assignee: person,
+        },
+      });
+      return {
+        counts: {
+          projects: await tx.project.count({ where: live }),
+          tasks: await tx.task.count({ where: live }),
+          inProgress: await tx.task.count({ where: { ...live, status: 'in_progress' } }),
+          completedThisWeek: await tx.task.count({
+            where: { ...live, status: 'done', completedAt: { gte: weekAgo } },
+          }),
+        },
+        recentTasks: recent.map(({ board, ...task }) => ({ ...task, boardName: board.name })),
+      };
     });
+  }
 
-    if (!workspace) {
-      throw new NotFoundException({
-        code: 'WORKSPACE_NOT_FOUND',
-        message: 'Workspace not found',
+  async update(tenant: Tenant, input: UpdateWorkspaceInput) {
+    const { workspaceId, role } = tenant;
+    try {
+      return await this.prisma.withTenant(workspaceId, async (tx) => {
+        const select = { id: true, name: true, slug: true, plan: true, logoUrl: true } as const;
+        const before = await tx.workspace.findUniqueOrThrow({ where: { id: workspaceId }, select });
+        const after = await tx.workspace.update({
+          where: { id: workspaceId },
+          data: input,
+          select,
+        });
+        await audit(tx, tenant, {
+          action: 'updated',
+          entityType: 'workspace',
+          entityId: workspaceId,
+          before,
+          after,
+        });
+        return { ...after, role };
       });
+    } catch (error) {
+      throw slugConflict(error);
     }
+  }
 
-    // Check slug uniqueness if changing
-    if (input.slug && input.slug !== workspace.slug) {
-      const slugExists = await this.prisma.workspace.findUnique({
-        where: { slug: input.slug },
-      });
-      if (slugExists) {
+  /** Soft delete. Refused while a subscription runs, which would keep charging. */
+  async delete(tenant: Tenant): Promise<void> {
+    const { workspaceId } = tenant;
+    await this.prisma.withTenant(workspaceId, async (tx) => {
+      const billing = await tx.billingCustomer.findUnique({ where: { workspaceId } });
+      if (billing?.stripeSubscriptionId && billing.status !== 'canceled') {
         throw new ConflictException({
-          code: 'SLUG_ALREADY_EXISTS',
-          message: `Workspace slug '${input.slug}' is already taken`,
+          code: 'SUBSCRIPTION_ACTIVE',
+          message: 'Cancel the subscription before deleting the workspace',
         });
       }
-    }
-
-    const before = { name: workspace.name, slug: workspace.slug, logoUrl: workspace.logoUrl };
-
-    const updated = await this.prisma.workspace.update({
-      where: { id: workspaceId },
-      data: {
-        ...(input.name !== undefined && { name: input.name }),
-        ...(input.slug !== undefined && { slug: input.slug }),
-        ...(input.logoUrl !== undefined && { logoUrl: input.logoUrl }),
-      },
+      await audit(tx, tenant, {
+        action: 'deleted',
+        entityType: 'workspace',
+        entityId: workspaceId,
+      });
+      await tx.workspace.update({
+        where: { id: workspaceId },
+        // Free the slug: a deleted workspace must not block its address forever.
+        data: { deletedAt: new Date(), slug: `deleted-${workspaceId}` },
+      });
     });
+  }
 
-    await this.auditService.log({
-      workspaceId,
-      userId,
-      action: 'updated',
-      entityType: 'workspace',
-      entityId: workspaceId,
-      before,
-      after: { name: updated.name, slug: updated.slug, logoUrl: updated.logoUrl },
+  // ── Members ──
+
+  members({ workspaceId }: Tenant, query: PaginationInput) {
+    return this.prisma.withTenant(workspaceId, async (tx) => {
+      const members = await tx.workspaceMember.findMany({
+        where: { workspaceId },
+        orderBy: { createdAt: 'asc' },
+        skip: (query.page - 1) * query.limit,
+        take: query.limit,
+        select: { id: true, userId: true, role: true, user: personWithEmail },
+      });
+      return page(members, await tx.workspaceMember.count({ where: { workspaceId } }), query);
     });
+  }
 
-    return {
-      id: updated.id,
-      name: updated.name,
-      slug: updated.slug,
-      logoUrl: updated.logoUrl,
-      plan: updated.plan,
-      createdAt: updated.createdAt,
-      updatedAt: updated.updatedAt,
-    };
+  updateRole(tenant: Tenant, memberId: string, role: Role) {
+    const { workspaceId } = tenant;
+    return this.prisma.withTenant(workspaceId, async (tx) => {
+      const member = await this.lockMember(tx, tenant, memberId, role);
+      if (role === Role.GUEST) await assertEntitled(tx, workspaceId, Feature.GUEST_ACCESS);
+      const updated = await tx.workspaceMember.update({
+        where: { id: memberId },
+        data: { role },
+        select: { id: true, userId: true, role: true, user: personWithEmail },
+      });
+      await audit(tx, tenant, {
+        action: 'updated',
+        entityType: 'member',
+        entityId: memberId,
+        before: { role: member.role },
+        after: { role },
+      });
+      return updated;
+    });
+  }
+
+  async removeMember(tenant: Tenant, memberId: string): Promise<void> {
+    const { workspaceId } = tenant;
+    const removedUserId = await this.prisma.withTenant(workspaceId, async (tx) => {
+      const member = await this.lockMember(tx, tenant, memberId);
+      await tx.workspaceMember.delete({ where: { id: memberId } });
+      await tx.task.updateMany({
+        where: { workspaceId, assigneeId: member.userId },
+        data: { assigneeId: null },
+      });
+      await audit(tx, tenant, {
+        action: 'deleted',
+        entityType: 'member',
+        entityId: memberId,
+        before: { userId: member.userId, role: member.role },
+      });
+      return member.userId;
+    });
+    this.realtime.removeMember(workspaceId, removedUserId);
   }
 
   /**
-   * Soft-delete a workspace. Only the owner can do this.
+   * Loads a member that is about to change. Owners are locked first, so two
+   * owners cannot demote each other at the same time and leave none.
    */
-  async delete(workspaceId: string, userId: string): Promise<void> {
-    const membership = await this.prisma.workspaceMember.findUnique({
-      where: {
-        workspaceId_userId: { workspaceId, userId },
-      },
-    });
-
-    if (!membership || membership.role !== 'owner') {
+  private async lockMember(tx: Tx, { workspaceId, role }: Tenant, memberId: string, next?: Role) {
+    const owners = await tx.$queryRaw<{ id: string }[]>`
+      SELECT id FROM workspace_members
+      WHERE workspace_id = ${workspaceId}::uuid AND role = 'owner' ORDER BY id FOR UPDATE`;
+    const member = await tx.workspaceMember.findFirst({ where: { id: memberId, workspaceId } });
+    if (!member) {
+      throw new NotFoundException({ code: 'MEMBER_NOT_FOUND', message: 'Member not found' });
+    }
+    if (!canChangeMember(role, member.role as Role, next)) {
       throw new ForbiddenException({
         code: 'FORBIDDEN',
-        message: 'Only the workspace owner can delete a workspace',
+        message: 'Only an owner can change an owner or hand out that role',
       });
     }
-
-    // Soft delete - Prisma middleware converts this to an update
-    await this.prisma.workspace.delete({
-      where: { id: workspaceId },
-    });
-
-    await this.auditService.log({
-      workspaceId,
-      userId,
-      action: 'deleted',
-      entityType: 'workspace',
-      entityId: workspaceId,
-    });
-
-    this.logger.log(`Workspace ${workspaceId} deleted by user ${userId}`);
+    if (owners.length <= 1 && owners[0]?.id === memberId && next !== Role.OWNER) {
+      throw new BadRequestException({
+        code: 'LAST_OWNER',
+        message: 'A workspace needs at least one owner. Make someone else an owner first.',
+      });
+    }
+    return member;
   }
 
-  /**
-   * Get all members of a workspace with pagination.
-   */
-  async getMembers(
-    workspaceId: string,
-    page: number,
-    limit: number,
-  ): Promise<PaginatedResponse<Record<string, unknown>>> {
-    const skip = (page - 1) * limit;
+  // ── Invites ──
 
-    const [members, total] = await Promise.all([
-      this.prisma.workspaceMember.findMany({
-        where: { workspaceId },
-        include: {
-          user: {
-            select: { id: true, email: true, name: true, avatarUrl: true },
-          },
-        },
-        skip,
-        take: limit,
-        orderBy: { createdAt: 'asc' },
+  invites({ workspaceId }: Tenant) {
+    return this.prisma.withTenant(workspaceId, (tx) =>
+      tx.workspaceInvite.findMany({
+        where: { workspaceId, acceptedAt: null, expiresAt: { gt: new Date() } },
+        orderBy: { createdAt: 'desc' },
+        select: { id: true, email: true, role: true, expiresAt: true },
       }),
-      this.prisma.workspaceMember.count({ where: { workspaceId } }),
-    ]);
-
-    return {
-      data: members.map((m) => ({
-        id: m.id,
-        userId: m.userId,
-        role: m.role,
-        user: m.user,
-        joinedAt: m.createdAt,
-      })),
-      meta: {
-        total,
-        page,
-        limit,
-        totalPages: Math.ceil(total / limit),
-      },
-    };
-  }
-
-  /**
-   * Invite a user to a workspace by email.
-   * Creates an invite record. If the user already has an account,
-   * they can accept it; otherwise, the invite is pending.
-   */
-  async inviteMember(
-    workspaceId: string,
-    invitedById: string,
-    input: InviteMemberInput,
-  ): Promise<Record<string, unknown>> {
-    const email = input.email.toLowerCase();
-
-    // Check if already a member
-    const existingUser = await this.prisma.user.findUnique({
-      where: { email },
-    });
-
-    if (existingUser) {
-      const existingMembership = await this.prisma.workspaceMember.findUnique({
-        where: {
-          workspaceId_userId: { workspaceId, userId: existingUser.id },
-        },
-      });
-
-      if (existingMembership) {
-        throw new ConflictException({
-          code: 'ALREADY_MEMBER',
-          message: 'This user is already a member of the workspace',
-        });
-      }
-    }
-
-    // Check if invite already exists
-    const existingInvite = await this.prisma.workspaceInvite.findUnique({
-      where: {
-        workspaceId_email: { workspaceId, email },
-      },
-    });
-
-    if (existingInvite && !existingInvite.acceptedAt && existingInvite.expiresAt > new Date()) {
-      throw new ConflictException({
-        code: 'INVITE_ALREADY_SENT',
-        message: 'An active invite already exists for this email',
-      });
-    }
-
-    // Delete old expired/accepted invite if exists
-    if (existingInvite) {
-      await this.prisma.workspaceInvite.delete({
-        where: { id: existingInvite.id },
-      });
-    }
-
-    const invite = await this.prisma.workspaceInvite.create({
-      data: {
-        id: uuidv4(),
-        workspaceId,
-        email,
-        role: input.role,
-        invitedById,
-        expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000), // 7 days
-      },
-    });
-
-    await this.auditService.log({
-      workspaceId,
-      userId: invitedById,
-      action: 'created',
-      entityType: 'workspace',
-      entityId: invite.id,
-      after: { email: invite.email, role: invite.role, type: 'invite' },
-    });
-
-    this.logger.log(`Invite sent to ${email} for workspace ${workspaceId}`);
-
-    return {
-      id: invite.id,
-      email: invite.email,
-      role: invite.role,
-      expiresAt: invite.expiresAt,
-      createdAt: invite.createdAt,
-    };
-  }
-
-  /**
-   * Update a workspace member's role.
-   */
-  async updateMemberRole(
-    workspaceId: string,
-    memberId: string,
-    newRole: string,
-    actorUserId: string,
-  ): Promise<Record<string, unknown>> {
-    const member = await this.prisma.workspaceMember.findFirst({
-      where: { id: memberId, workspaceId },
-      include: {
-        user: {
-          select: { id: true, email: true, name: true },
-        },
-      },
-    });
-
-    if (!member) {
-      throw new NotFoundException({
-        code: 'MEMBER_NOT_FOUND',
-        message: 'Workspace member not found',
-      });
-    }
-
-    // Prevent changing the last owner's role
-    if (member.role === 'owner' && newRole !== 'owner') {
-      const ownerCount = await this.prisma.workspaceMember.count({
-        where: { workspaceId, role: 'owner' },
-      });
-      if (ownerCount <= 1) {
-        throw new BadRequestException({
-          code: 'LAST_OWNER',
-          message: 'Cannot change the role of the last owner. Transfer ownership first.',
-        });
-      }
-    }
-
-    const before = { role: member.role };
-
-    const updated = await this.prisma.workspaceMember.update({
-      where: { id: memberId },
-      data: { role: newRole },
-      include: {
-        user: {
-          select: { id: true, email: true, name: true, avatarUrl: true },
-        },
-      },
-    });
-
-    await this.auditService.log({
-      workspaceId,
-      userId: actorUserId,
-      action: 'updated',
-      entityType: 'workspace',
-      entityId: memberId,
-      before,
-      after: { role: newRole, type: 'member_role_change' },
-    });
-
-    return {
-      id: updated.id,
-      userId: updated.userId,
-      role: updated.role,
-      user: updated.user,
-    };
-  }
-
-  /**
-   * Remove a member from a workspace.
-   */
-  async removeMember(
-    workspaceId: string,
-    memberId: string,
-    actorUserId: string,
-  ): Promise<void> {
-    const member = await this.prisma.workspaceMember.findFirst({
-      where: { id: memberId, workspaceId },
-    });
-
-    if (!member) {
-      throw new NotFoundException({
-        code: 'MEMBER_NOT_FOUND',
-        message: 'Workspace member not found',
-      });
-    }
-
-    // Cannot remove the last owner
-    if (member.role === 'owner') {
-      const ownerCount = await this.prisma.workspaceMember.count({
-        where: { workspaceId, role: 'owner' },
-      });
-      if (ownerCount <= 1) {
-        throw new BadRequestException({
-          code: 'LAST_OWNER',
-          message: 'Cannot remove the last owner from the workspace',
-        });
-      }
-    }
-
-    await this.prisma.workspaceMember.delete({
-      where: { id: memberId },
-    });
-
-    await this.auditService.log({
-      workspaceId,
-      userId: actorUserId,
-      action: 'deleted',
-      entityType: 'workspace',
-      entityId: memberId,
-      after: { userId: member.userId, type: 'member_removed' },
-    });
-
-    this.logger.log(
-      `Member ${memberId} removed from workspace ${workspaceId} by ${actorUserId}`,
     );
   }
+
+  async invite(tenant: Tenant, { email, role }: InviteMemberInput) {
+    const { workspaceId, userId } = tenant;
+    const { invite, workspaceName } = await this.prisma.withTenant(workspaceId, async (tx) => {
+      const open = await tx.workspaceInvite.findUnique({
+        where: { workspaceId_email: { workspaceId, email } },
+      });
+      if (open && !open.acceptedAt && open.expiresAt > new Date()) {
+        throw new ConflictException({ code: 'INVITE_EXISTS', message: 'Already invited' });
+      }
+      const member = await tx.workspaceMember.findFirst({
+        where: { workspaceId, user: { email } },
+      });
+      if (member) {
+        throw new ConflictException({ code: 'ALREADY_MEMBER', message: 'Already a member' });
+      }
+      if (role === 'guest') await assertEntitled(tx, workspaceId, Feature.GUEST_ACCESS);
+      await assertEntitled(tx, workspaceId, Feature.MAX_MEMBERS, () => countSeats(tx, workspaceId));
+
+      const data = {
+        role,
+        invitedById: userId,
+        acceptedAt: null,
+        expiresAt: new Date(Date.now() + INVITE_DAYS * 24 * 60 * 60 * 1000),
+      };
+      const invite = await tx.workspaceInvite.upsert({
+        where: { workspaceId_email: { workspaceId, email } },
+        create: { workspaceId, email, ...data },
+        update: data,
+        select: { id: true, email: true, role: true, expiresAt: true },
+      });
+      await audit(tx, tenant, {
+        action: 'created',
+        entityType: 'invite',
+        entityId: invite.id,
+        after: { email, role },
+      });
+      const { name } = await tx.workspace.findUniqueOrThrow({ where: { id: workspaceId } });
+      return { invite, workspaceName: name };
+    });
+    void this.mail.send(
+      email,
+      `Join ${workspaceName.replace(/[\r\n]+/g, ' ')} on Notch`,
+      `You were invited to the workspace "${workspaceName}".\n\n` +
+        `Sign in with this email address at ${env.appUrl}/login to accept.\n` +
+        `The invite expires in ${INVITE_DAYS} days.`,
+    );
+    return invite;
+  }
+
+  async revokeInvite(tenant: Tenant, inviteId: string): Promise<void> {
+    const { workspaceId } = tenant;
+    await this.prisma.withTenant(workspaceId, async (tx) => {
+      const { count } = await tx.workspaceInvite.deleteMany({
+        where: { id: inviteId, workspaceId, acceptedAt: null },
+      });
+      if (count === 0) throw inviteNotFound();
+      await audit(tx, tenant, { action: 'deleted', entityType: 'invite', entityId: inviteId });
+    });
+  }
+
+  /** Open invites for the user's address. The policy hides them until it is verified. */
+  pendingInvites(userId: string) {
+    return this.prisma.withUser(userId, async (tx) => {
+      const user = await tx.user.findUniqueOrThrow({ where: { id: userId } });
+      if (!user.emailVerified) return [];
+      return tx.workspaceInvite.findMany({
+        where: {
+          email: user.email,
+          acceptedAt: null,
+          expiresAt: { gt: new Date() },
+          workspace: { deletedAt: null },
+        },
+        select: {
+          id: true,
+          role: true,
+          expiresAt: true,
+          workspace: { select: { name: true } },
+        },
+      });
+    });
+  }
+
+  acceptInvite(userId: string, inviteId: string) {
+    return this.prisma.withUser(userId, async (tx) => {
+      const user = await tx.user.findUniqueOrThrow({ where: { id: userId } });
+      const invite = await tx.workspaceInvite.findFirst({
+        where: {
+          id: inviteId,
+          email: user.email,
+          acceptedAt: null,
+          expiresAt: { gt: new Date() },
+          workspace: { deletedAt: null },
+        },
+      });
+      if (!invite || !user.emailVerified) throw inviteNotFound();
+
+      const { workspaceId, role } = invite;
+      await setLocal(tx, 'app.workspace_id', workspaceId);
+      const { count } = await tx.workspaceInvite.updateMany({
+        where: { id: inviteId, workspaceId, acceptedAt: null },
+        data: { acceptedAt: new Date() },
+      });
+      if (count === 0) throw inviteNotFound();
+      const member = await tx.workspaceMember.upsert({
+        where: { workspaceId_userId: { workspaceId, userId } },
+        create: { workspaceId, userId, role },
+        update: {},
+      });
+      await audit(
+        tx,
+        { workspaceId, userId },
+        {
+          action: 'created',
+          entityType: 'member',
+          entityId: member.id,
+          after: { role: member.role },
+        },
+      );
+      const workspace = await tx.workspace.findUniqueOrThrow({
+        where: { id: workspaceId },
+        select: { id: true, name: true, slug: true, plan: true },
+      });
+      return { ...workspace, role: member.role };
+    });
+  }
+}
+
+const inviteNotFound = () =>
+  new NotFoundException({ code: 'INVITE_NOT_FOUND', message: 'Invite not found or expired' });
+
+function slugConflict(error: unknown): unknown {
+  if (!isUniqueViolation(error)) return error;
+  return new ConflictException({ code: 'SLUG_TAKEN', message: 'This address is already taken' });
 }

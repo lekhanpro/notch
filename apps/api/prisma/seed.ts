@@ -1,614 +1,344 @@
-import { PrismaClient } from '@prisma/client';
-import { randomUUID } from 'crypto';
+import { PrismaPg } from '@prisma/adapter-pg';
+import { hash } from 'bcryptjs';
+import { existsSync } from 'node:fs';
+import { setLocal, type Tx } from '../src/common/prisma/prisma.service';
+import { PrismaClient } from '../src/generated/prisma/client';
+import { indexComment, indexTask } from '../src/modules/ai/search-index';
+import { POSITION_GAP } from '../src/modules/task/task.shared';
 
-const prisma = new PrismaClient();
+// Two workspaces for local development. Running it again changes nothing.
 
-// ---------------------------------------------------------------------------
-// Deterministic IDs for reproducible seed data
-// ---------------------------------------------------------------------------
+const PASSWORD = 'Password123!';
 
-const IDS = {
-  // Users
-  alice: '10000000-0000-0000-0000-000000000001',
-  bob: '10000000-0000-0000-0000-000000000002',
-  charlie: '10000000-0000-0000-0000-000000000003',
-  diana: '10000000-0000-0000-0000-000000000004',
+const id = (group: number, n: number) =>
+  `${group}0000000-0000-0000-0000-${String(n).padStart(12, '0')}`;
 
-  // Workspaces
-  acme: '20000000-0000-0000-0000-000000000001',
-  startup: '20000000-0000-0000-0000-000000000002',
-
-  // Projects - Acme
-  acmeEngineering: '30000000-0000-0000-0000-000000000001',
-  acmeMarketing: '30000000-0000-0000-0000-000000000002',
-
-  // Projects - Startup
-  startupMvp: '30000000-0000-0000-0000-000000000003',
-  startupGrowth: '30000000-0000-0000-0000-000000000004',
-
-  // Boards
-  acmeSprintBoard: '40000000-0000-0000-0000-000000000001',
-  acmeCampaignBoard: '40000000-0000-0000-0000-000000000002',
-  startupProductBoard: '40000000-0000-0000-0000-000000000003',
-  startupGrowthBoard: '40000000-0000-0000-0000-000000000004',
-
-  // Labels - Acme
-  acmeBug: '50000000-0000-0000-0000-000000000001',
-  acmeFeature: '50000000-0000-0000-0000-000000000002',
-  acmeUrgent: '50000000-0000-0000-0000-000000000003',
-  acmeFrontend: '50000000-0000-0000-0000-000000000004',
-  acmeBackend: '50000000-0000-0000-0000-000000000005',
-
-  // Labels - Startup
-  startupBug: '50000000-0000-0000-0000-000000000006',
-  startupFeature: '50000000-0000-0000-0000-000000000007',
-  startupDesign: '50000000-0000-0000-0000-000000000008',
+const USERS = {
+  alice: { id: id(1, 1), email: 'alice@acme.com', name: 'Alice Johnson' },
+  bob: { id: id(1, 2), email: 'bob@acme.com', name: 'Bob Martinez' },
+  charlie: { id: id(1, 3), email: 'charlie@startup.com', name: 'Charlie Kim' },
+  diana: { id: id(1, 4), email: 'diana@startup.com', name: 'Diana Patel' },
 };
-
-// Pre-computed bcrypt hash for 'Password123!' with cost factor 10
-const PASSWORD_HASH = '$2b$10$EixZaYVK1fsbw1ZfbX3OXePaWxn96p36XQxze1C9mIoF3E.Xq.YGe';
-
-async function main() {
-  console.log('Seeding database...');
-
-  // -------------------------------------------------------------------------
-  // Users
-  // -------------------------------------------------------------------------
-
-  console.log('Creating users...');
-
-  const alice = await prisma.user.upsert({
-    where: { id: IDS.alice },
-    update: {},
-    create: {
-      id: IDS.alice,
-      email: 'alice@acme.com',
-      name: 'Alice Johnson',
-      passwordHash: PASSWORD_HASH,
-      avatarUrl: 'https://api.dicebear.com/7.x/avataaars/svg?seed=alice',
-      emailVerified: true,
-    },
-  });
-
-  const bob = await prisma.user.upsert({
-    where: { id: IDS.bob },
-    update: {},
-    create: {
-      id: IDS.bob,
-      email: 'bob@acme.com',
-      name: 'Bob Martinez',
-      passwordHash: PASSWORD_HASH,
-      avatarUrl: 'https://api.dicebear.com/7.x/avataaars/svg?seed=bob',
-      emailVerified: true,
-    },
-  });
-
-  const charlie = await prisma.user.upsert({
-    where: { id: IDS.charlie },
-    update: {},
-    create: {
-      id: IDS.charlie,
-      email: 'charlie@startup.com',
-      name: 'Charlie Kim',
-      passwordHash: PASSWORD_HASH,
-      avatarUrl: 'https://api.dicebear.com/7.x/avataaars/svg?seed=charlie',
-      emailVerified: true,
-    },
-  });
-
-  const diana = await prisma.user.upsert({
-    where: { id: IDS.diana },
-    update: {},
-    create: {
-      id: IDS.diana,
-      email: 'diana@startup.com',
-      name: 'Diana Patel',
-      passwordHash: PASSWORD_HASH,
-      avatarUrl: 'https://api.dicebear.com/7.x/avataaars/svg?seed=diana',
-      emailVerified: true,
-    },
-  });
-
-  // -------------------------------------------------------------------------
-  // Workspaces
-  // -------------------------------------------------------------------------
-
-  console.log('Creating workspaces...');
-
-  const acme = await prisma.workspace.upsert({
-    where: { id: IDS.acme },
-    update: {},
-    create: {
-      id: IDS.acme,
-      name: 'Acme Corp',
-      slug: 'acme',
-      ownerId: alice.id,
-      settings: {
-        defaultBoardColumns: ['To Do', 'In Progress', 'Review', 'Done'],
-        timezone: 'America/New_York',
-      },
-    },
-  });
-
-  const startup = await prisma.workspace.upsert({
-    where: { id: IDS.startup },
-    update: {},
-    create: {
-      id: IDS.startup,
-      name: 'Startup Inc',
-      slug: 'startup',
-      ownerId: charlie.id,
-      settings: {
-        defaultBoardColumns: ['To Do', 'In Progress', 'Review', 'Done'],
-        timezone: 'America/Los_Angeles',
-      },
-    },
-  });
-
-  // -------------------------------------------------------------------------
-  // Workspace Members
-  // -------------------------------------------------------------------------
-
-  console.log('Creating workspace members...');
-
-  // Acme Corp members
-  const acmeMembers = [
-    { workspaceId: acme.id, userId: alice.id, role: 'owner' },
-    { workspaceId: acme.id, userId: bob.id, role: 'admin' },
-    { workspaceId: acme.id, userId: diana.id, role: 'member' },
-  ];
-
-  // Startup Inc members
-  const startupMembers = [
-    { workspaceId: startup.id, userId: charlie.id, role: 'owner' },
-    { workspaceId: startup.id, userId: diana.id, role: 'admin' },
-    { workspaceId: startup.id, userId: bob.id, role: 'viewer' },
-  ];
-
-  for (const member of [...acmeMembers, ...startupMembers]) {
-    await prisma.workspaceMember.upsert({
-      where: {
-        workspaceId_userId: {
-          workspaceId: member.workspaceId,
-          userId: member.userId,
-        },
-      },
-      update: {},
-      create: member,
-    });
-  }
-
-  // -------------------------------------------------------------------------
-  // Subscriptions & Entitlements
-  // -------------------------------------------------------------------------
-
-  console.log('Creating subscriptions...');
-
-  await prisma.subscription.upsert({
-    where: { workspaceId: acme.id },
-    update: {},
-    create: {
-      workspaceId: acme.id,
-      stripeCustomerId: 'cus_acme_seed_001',
-      stripeSubscriptionId: 'sub_acme_seed_001',
-      plan: 'pro',
-      status: 'active',
-      seatCount: 10,
-      currentPeriodStart: new Date('2025-01-01T00:00:00Z'),
-      currentPeriodEnd: new Date('2025-02-01T00:00:00Z'),
-    },
-  });
-
-  await prisma.subscription.upsert({
-    where: { workspaceId: startup.id },
-    update: {},
-    create: {
-      workspaceId: startup.id,
-      stripeCustomerId: 'cus_startup_seed_001',
-      plan: 'free',
-      status: 'active',
-      seatCount: 3,
-    },
-  });
-
-  await prisma.entitlement.upsert({
-    where: { workspaceId: acme.id },
-    update: {},
-    create: {
-      workspaceId: acme.id,
-      plan: 'pro',
-      taskLimit: 10000,
-      memberLimit: 25,
-      aiQueryLimit: 500,
-      storageLimitBytes: 10737418240,
-      features: { customFields: true, timeTracking: true, automations: true },
-    },
-  });
-
-  await prisma.entitlement.upsert({
-    where: { workspaceId: startup.id },
-    update: {},
-    create: {
-      workspaceId: startup.id,
-      plan: 'free',
-      taskLimit: 100,
-      memberLimit: 3,
-      aiQueryLimit: 10,
-      storageLimitBytes: 104857600,
-      features: {},
-    },
-  });
-
-  // -------------------------------------------------------------------------
-  // Labels
-  // -------------------------------------------------------------------------
-
-  console.log('Creating labels...');
-
-  const acmeLabels = [
-    { id: IDS.acmeBug, workspaceId: acme.id, name: 'bug', color: '#EF4444' },
-    { id: IDS.acmeFeature, workspaceId: acme.id, name: 'feature', color: '#3B82F6' },
-    { id: IDS.acmeUrgent, workspaceId: acme.id, name: 'urgent', color: '#F59E0B' },
-    { id: IDS.acmeFrontend, workspaceId: acme.id, name: 'frontend', color: '#8B5CF6' },
-    { id: IDS.acmeBackend, workspaceId: acme.id, name: 'backend', color: '#10B981' },
-  ];
-
-  const startupLabels = [
-    { id: IDS.startupBug, workspaceId: startup.id, name: 'bug', color: '#EF4444' },
-    { id: IDS.startupFeature, workspaceId: startup.id, name: 'feature', color: '#3B82F6' },
-    { id: IDS.startupDesign, workspaceId: startup.id, name: 'design', color: '#EC4899' },
-  ];
-
-  for (const label of [...acmeLabels, ...startupLabels]) {
-    await prisma.label.upsert({
-      where: { workspaceId_name: { workspaceId: label.workspaceId, name: label.name } },
-      update: {},
-      create: label,
-    });
-  }
-
-  // -------------------------------------------------------------------------
-  // Projects
-  // -------------------------------------------------------------------------
-
-  console.log('Creating projects...');
-
-  await prisma.project.upsert({
-    where: { id: IDS.acmeEngineering },
-    update: {},
-    create: {
-      id: IDS.acmeEngineering,
-      workspaceId: acme.id,
-      name: 'Engineering',
-      description: 'Core product development and infrastructure',
-      color: '#3B82F6',
-      createdBy: alice.id,
-    },
-  });
-
-  await prisma.project.upsert({
-    where: { id: IDS.acmeMarketing },
-    update: {},
-    create: {
-      id: IDS.acmeMarketing,
-      workspaceId: acme.id,
-      name: 'Marketing',
-      description: 'Marketing campaigns and content',
-      color: '#EC4899',
-      createdBy: alice.id,
-    },
-  });
-
-  await prisma.project.upsert({
-    where: { id: IDS.startupMvp },
-    update: {},
-    create: {
-      id: IDS.startupMvp,
-      workspaceId: startup.id,
-      name: 'MVP Build',
-      description: 'Building the minimum viable product',
-      color: '#10B981',
-      createdBy: charlie.id,
-    },
-  });
-
-  await prisma.project.upsert({
-    where: { id: IDS.startupGrowth },
-    update: {},
-    create: {
-      id: IDS.startupGrowth,
-      workspaceId: startup.id,
-      name: 'Growth',
-      description: 'User acquisition and retention initiatives',
-      color: '#F59E0B',
-      createdBy: charlie.id,
-    },
-  });
-
-  // -------------------------------------------------------------------------
-  // Boards and Columns
-  // -------------------------------------------------------------------------
-
-  console.log('Creating boards and columns...');
-
-  const columnNames = ['To Do', 'In Progress', 'Review', 'Done'];
-
-  const boards = [
-    { id: IDS.acmeSprintBoard, workspaceId: acme.id, projectId: IDS.acmeEngineering, name: 'Sprint 12', description: 'Jan 15 - Jan 29', createdBy: alice.id },
-    { id: IDS.acmeCampaignBoard, workspaceId: acme.id, projectId: IDS.acmeMarketing, name: 'Q1 Campaign', description: 'Q1 2025 marketing campaigns', createdBy: bob.id },
-    { id: IDS.startupProductBoard, workspaceId: startup.id, projectId: IDS.startupMvp, name: 'Product Backlog', description: 'All MVP features', createdBy: charlie.id },
-    { id: IDS.startupGrowthBoard, workspaceId: startup.id, projectId: IDS.startupGrowth, name: 'Growth Experiments', description: 'A/B tests and growth hacks', createdBy: diana.id },
-  ];
-
-  for (const board of boards) {
-    await prisma.board.upsert({
-      where: { id: board.id },
-      update: {},
-      create: board,
-    });
-
-    for (let i = 0; i < columnNames.length; i++) {
-      const colId = randomUUID();
-      await prisma.column.upsert({
-        where: { id: colId },
-        update: {},
-        create: {
-          id: colId,
-          workspaceId: board.workspaceId,
-          boardId: board.id,
-          name: columnNames[i],
-          position: i,
-        },
-      });
-    }
-  }
-
-  // -------------------------------------------------------------------------
-  // Tasks
-  // -------------------------------------------------------------------------
-
-  console.log('Creating tasks...');
-
-  // Get columns for Acme Sprint Board
-  const acmeSprintColumns = await prisma.column.findMany({
-    where: { boardId: IDS.acmeSprintBoard },
-    orderBy: { position: 'asc' },
-  });
-
-  const acmeTasks = [
-    {
-      workspaceId: acme.id, boardId: IDS.acmeSprintBoard, columnId: acmeSprintColumns[0].id,
-      projectId: IDS.acmeEngineering, title: 'Implement user registration flow',
-      description: 'Build the full registration flow including email verification, password strength validation, and welcome email.',
-      priority: 'high', assigneeId: bob.id, reporterId: alice.id, position: 0,
-      labels: [IDS.acmeFeature, IDS.acmeFrontend],
-    },
-    {
-      workspaceId: acme.id, boardId: IDS.acmeSprintBoard, columnId: acmeSprintColumns[0].id,
-      projectId: IDS.acmeEngineering, title: 'Fix session timeout not redirecting',
-      description: 'Users report that expired sessions show a blank page instead of redirecting to login.',
-      priority: 'urgent', assigneeId: bob.id, reporterId: diana.id, position: 1,
-      labels: [IDS.acmeBug, IDS.acmeFrontend],
-    },
-    {
-      workspaceId: acme.id, boardId: IDS.acmeSprintBoard, columnId: acmeSprintColumns[1].id,
-      projectId: IDS.acmeEngineering, title: 'Set up RLS policies for all tables',
-      description: 'Apply Row-Level Security policies to enforce tenant isolation at the database level.',
-      priority: 'high', assigneeId: alice.id, reporterId: alice.id, position: 0,
-      labels: [IDS.acmeFeature, IDS.acmeBackend],
-    },
-    {
-      workspaceId: acme.id, boardId: IDS.acmeSprintBoard, columnId: acmeSprintColumns[2].id,
-      projectId: IDS.acmeEngineering, title: 'Add rate limiting to auth endpoints',
-      description: 'Implement per-IP rate limiting on login, register, and magic link endpoints to prevent brute force attacks.',
-      priority: 'medium', assigneeId: diana.id, reporterId: bob.id, position: 0,
-      labels: [IDS.acmeBackend],
-    },
-    {
-      workspaceId: acme.id, boardId: IDS.acmeSprintBoard, columnId: acmeSprintColumns[3].id,
-      projectId: IDS.acmeEngineering, title: 'Configure CI pipeline with GitHub Actions',
-      description: 'Set up lint, typecheck, unit test, integration test, and build jobs.',
-      priority: 'medium', assigneeId: alice.id, reporterId: alice.id, position: 0,
-      labels: [IDS.acmeBackend],
-    },
-  ];
-
-  // Get columns for Startup Product Board
-  const startupProductColumns = await prisma.column.findMany({
-    where: { boardId: IDS.startupProductBoard },
-    orderBy: { position: 'asc' },
-  });
-
-  const startupTasks = [
-    {
-      workspaceId: startup.id, boardId: IDS.startupProductBoard, columnId: startupProductColumns[0].id,
-      projectId: IDS.startupMvp, title: 'Design onboarding wizard',
-      description: 'Create a 3-step onboarding flow: create workspace, invite team, create first board.',
-      priority: 'high', assigneeId: diana.id, reporterId: charlie.id, position: 0,
-      labels: [IDS.startupFeature, IDS.startupDesign],
-    },
-    {
-      workspaceId: startup.id, boardId: IDS.startupProductBoard, columnId: startupProductColumns[0].id,
-      projectId: IDS.startupMvp, title: 'Build board kanban view',
-      description: 'Implement drag-and-drop kanban board with columns and task cards.',
-      priority: 'high', assigneeId: charlie.id, reporterId: charlie.id, position: 1,
-      labels: [IDS.startupFeature],
-    },
-    {
-      workspaceId: startup.id, boardId: IDS.startupProductBoard, columnId: startupProductColumns[1].id,
-      projectId: IDS.startupMvp, title: 'Implement Stripe billing integration',
-      description: 'Set up Stripe checkout, webhook handlers, and subscription management.',
-      priority: 'medium', assigneeId: charlie.id, reporterId: charlie.id, position: 0,
-      labels: [IDS.startupFeature],
-    },
-  ];
-
-  for (const taskData of [...acmeTasks, ...startupTasks]) {
-    const { labels, ...task } = taskData;
-    const taskId = randomUUID();
-
-    await prisma.task.create({
-      data: {
-        id: taskId,
-        ...task,
-      },
-    });
-
-    // Attach labels
-    if (labels && labels.length > 0) {
-      for (const labelId of labels) {
-        await prisma.taskLabel.create({
-          data: {
-            workspaceId: task.workspaceId,
-            taskId,
-            labelId,
-          },
-        });
-      }
-    }
-
-    // Create subtasks for the first task
-    if (task.title === 'Implement user registration flow') {
-      const subtasks = [
-        'Create registration form component',
-        'Implement email verification endpoint',
-        'Design and send welcome email template',
-        'Add password strength meter',
-      ];
-      for (let i = 0; i < subtasks.length; i++) {
-        await prisma.subtask.create({
-          data: {
-            workspaceId: task.workspaceId,
-            taskId,
-            title: subtasks[i],
-            position: i,
-            completed: i < 2, // First two are done
-            completedBy: i < 2 ? bob.id : undefined,
-            completedAt: i < 2 ? new Date() : undefined,
-          },
-        });
-      }
-    }
-  }
-
-  // -------------------------------------------------------------------------
-  // Comments
-  // -------------------------------------------------------------------------
-
-  console.log('Creating comments...');
-
-  const acmeTaskIds = await prisma.task.findMany({
-    where: { workspaceId: acme.id },
-    select: { id: true, title: true },
-    take: 2,
-  });
-
-  if (acmeTaskIds.length > 0) {
-    await prisma.comment.create({
-      data: {
-        workspaceId: acme.id,
-        taskId: acmeTaskIds[0].id,
-        authorId: alice.id,
-        content: 'I started working on the form validation. Using Zod for schema validation on both client and server.',
-        mentions: [],
-      },
-    });
-
-    await prisma.comment.create({
-      data: {
-        workspaceId: acme.id,
-        taskId: acmeTaskIds[0].id,
-        authorId: bob.id,
-        content: 'Looks good. Make sure to add rate limiting on the registration endpoint as well.',
-        mentions: [alice.id],
-      },
-    });
-
-    await prisma.comment.create({
-      data: {
-        workspaceId: acme.id,
-        taskId: acmeTaskIds[0].id,
-        authorId: diana.id,
-        content: 'I can help with the email template. Will have a draft ready by tomorrow.',
-        mentions: [],
-      },
-    });
-  }
-
-  const startupTaskIds = await prisma.task.findMany({
-    where: { workspaceId: startup.id },
-    select: { id: true, title: true },
-    take: 1,
-  });
-
-  if (startupTaskIds.length > 0) {
-    await prisma.comment.create({
-      data: {
-        workspaceId: startup.id,
-        taskId: startupTaskIds[0].id,
-        authorId: charlie.id,
-        content: 'Sharing the Figma link for the onboarding flow: https://figma.com/file/example',
-        mentions: [diana.id],
-      },
-    });
-
-    await prisma.comment.create({
-      data: {
-        workspaceId: startup.id,
-        taskId: startupTaskIds[0].id,
-        authorId: diana.id,
-        content: 'Thanks! I will review the designs and start on the implementation this week.',
-        mentions: [],
-      },
-    });
-  }
-
-  // -------------------------------------------------------------------------
-  // Audit Logs (sample entries)
-  // -------------------------------------------------------------------------
-
-  console.log('Creating sample audit logs...');
-
-  await prisma.auditLog.create({
-    data: {
-      workspaceId: acme.id,
-      actorId: alice.id,
-      action: 'workspace.created',
-      resourceType: 'workspace',
-      resourceId: acme.id,
-      afterState: { name: 'Acme Corp', slug: 'acme' },
-      ipAddress: '203.0.113.1',
-      requestId: 'seed-req-001',
-    },
-  });
-
-  await prisma.auditLog.create({
-    data: {
-      workspaceId: startup.id,
-      actorId: charlie.id,
-      action: 'workspace.created',
-      resourceType: 'workspace',
-      resourceId: startup.id,
-      afterState: { name: 'Startup Inc', slug: 'startup' },
-      ipAddress: '198.51.100.1',
-      requestId: 'seed-req-002',
-    },
-  });
-
-  console.log('Seed data created successfully.');
-  console.log('');
-  console.log('Test Accounts:');
-  console.log('  alice@acme.com    / Password123!  (Acme Corp - owner)');
-  console.log('  bob@acme.com      / Password123!  (Acme Corp - admin, Startup Inc - viewer)');
-  console.log('  charlie@startup.com / Password123! (Startup Inc - owner)');
-  console.log('  diana@startup.com / Password123!  (Startup Inc - admin, Acme Corp - member)');
+type UserKey = keyof typeof USERS;
+
+const COLUMNS = [
+  { name: 'To Do', color: '#94a3b8', taskStatus: 'todo' },
+  { name: 'In Progress', color: '#3b82f6', taskStatus: 'in_progress' },
+  { name: 'In Review', color: '#f59e0b', taskStatus: 'in_review' },
+  { name: 'Done', color: '#22c55e', taskStatus: 'done' },
+];
+
+interface SeedTask {
+  column: number;
+  title: string;
+  description: string;
+  priority: string;
+  assignee: UserKey;
+  reporter: UserKey;
+  labels: string[];
+  subtasks?: string[];
+  comments?: Array<[UserKey, string]>;
 }
 
-main()
-  .catch((e) => {
-    console.error('Seed failed:', e);
-    process.exit(1);
-  })
-  .finally(async () => {
-    await prisma.$disconnect();
+interface SeedWorkspace {
+  id: string;
+  name: string;
+  slug: string;
+  plan: string;
+  members: Array<[UserKey, string]>;
+  labels: Record<string, string>;
+  projects: Array<{
+    name: string;
+    description: string;
+    color: string;
+    board: { name: string; description: string; tasks: SeedTask[] };
+  }>;
+}
+
+const WORKSPACES: SeedWorkspace[] = [
+  {
+    id: id(2, 1),
+    name: 'Acme Corp',
+    slug: 'acme',
+    plan: 'pro',
+    members: [
+      ['alice', 'owner'],
+      ['bob', 'admin'],
+      ['diana', 'member'],
+    ],
+    labels: {
+      bug: '#EF4444',
+      feature: '#3B82F6',
+      urgent: '#F59E0B',
+      frontend: '#8B5CF6',
+      backend: '#10B981',
+    },
+    projects: [
+      {
+        name: 'Engineering',
+        description: 'Core product development and infrastructure',
+        color: '#6d5ce7',
+        board: {
+          name: 'Sprint 12',
+          description: 'Jan 15 - Jan 29',
+          tasks: [
+            {
+              column: 0,
+              title: 'Implement user registration flow',
+              description:
+                'Build the full registration flow including email verification, password strength validation, and welcome email.',
+              priority: 'high',
+              assignee: 'bob',
+              reporter: 'alice',
+              labels: ['feature', 'frontend'],
+              subtasks: [
+                'Create registration form component',
+                'Implement email verification endpoint',
+                'Design and send welcome email template',
+                'Add password strength meter',
+              ],
+              comments: [
+                [
+                  'bob',
+                  'I started working on the form validation. Using Zod for schema validation on both client and server.',
+                ],
+                [
+                  'alice',
+                  'Looks good. Make sure to add rate limiting on the registration endpoint as well.',
+                ],
+                [
+                  'diana',
+                  'I can help with the email template. Will have a draft ready by tomorrow.',
+                ],
+              ],
+            },
+            {
+              column: 0,
+              title: 'Fix session timeout not redirecting',
+              description:
+                'Users report that expired sessions show a blank page instead of redirecting to login.',
+              priority: 'urgent',
+              assignee: 'bob',
+              reporter: 'diana',
+              labels: ['bug', 'urgent'],
+            },
+            {
+              column: 1,
+              title: 'Set up RLS policies for all tables',
+              description:
+                'Apply Row-Level Security policies to enforce tenant isolation at the database level.',
+              priority: 'high',
+              assignee: 'alice',
+              reporter: 'alice',
+              labels: ['backend'],
+            },
+            {
+              column: 2,
+              title: 'Add rate limiting to auth endpoints',
+              description:
+                'Implement per-IP rate limiting on login, register, and magic link endpoints to prevent brute force attacks.',
+              priority: 'medium',
+              assignee: 'diana',
+              reporter: 'bob',
+              labels: ['backend'],
+            },
+            {
+              column: 3,
+              title: 'Configure CI pipeline with GitHub Actions',
+              description: 'Set up lint, typecheck, unit test, integration test, and build jobs.',
+              priority: 'medium',
+              assignee: 'alice',
+              reporter: 'alice',
+              labels: ['backend'],
+            },
+          ],
+        },
+      },
+      {
+        name: 'Marketing',
+        description: 'Marketing campaigns and content',
+        color: '#e17055',
+        board: { name: 'Q1 Campaign', description: 'Q1 2025 marketing campaigns', tasks: [] },
+      },
+    ],
+  },
+  {
+    id: id(2, 2),
+    name: 'Startup Inc',
+    slug: 'startup',
+    plan: 'free',
+    members: [
+      ['charlie', 'owner'],
+      ['diana', 'admin'],
+    ],
+    labels: { bug: '#EF4444', feature: '#3B82F6', design: '#EC4899' },
+    projects: [
+      {
+        name: 'MVP Build',
+        description: 'Building the minimum viable product',
+        color: '#00b894',
+        board: {
+          name: 'Product Backlog',
+          description: 'All MVP features',
+          tasks: [
+            {
+              column: 0,
+              title: 'Design onboarding wizard',
+              description:
+                'Create a 3-step onboarding flow: create workspace, invite team, create first board.',
+              priority: 'high',
+              assignee: 'diana',
+              reporter: 'charlie',
+              labels: ['design', 'feature'],
+              comments: [
+                [
+                  'diana',
+                  'Sharing the Figma link for the onboarding flow: https://figma.com/file/example',
+                ],
+                [
+                  'charlie',
+                  'Thanks! I will review the designs and start on the implementation this week.',
+                ],
+              ],
+            },
+            {
+              column: 0,
+              title: 'Build board kanban view',
+              description: 'Implement drag-and-drop kanban board with columns and task cards.',
+              priority: 'high',
+              assignee: 'charlie',
+              reporter: 'charlie',
+              labels: ['feature'],
+            },
+            {
+              column: 1,
+              title: 'Implement Stripe billing integration',
+              description: 'Set up Stripe checkout, webhook handlers, and subscription management.',
+              priority: 'medium',
+              assignee: 'charlie',
+              reporter: 'charlie',
+              labels: ['feature'],
+            },
+          ],
+        },
+      },
+      {
+        name: 'Growth',
+        description: 'User acquisition and retention initiatives',
+        color: '#fdcb6e',
+        board: {
+          name: 'Growth Experiments',
+          description: 'A/B tests and growth hacks',
+          tasks: [],
+        },
+      },
+    ],
+  },
+];
+
+async function seedWorkspace(tx: Tx, seed: SeedWorkspace): Promise<void> {
+  const workspaceId = seed.id;
+  await setLocal(tx, 'app.workspace_id', workspaceId);
+  if (await tx.workspace.findUnique({ where: { id: workspaceId } })) return;
+
+  await tx.workspace.create({
+    data: { id: workspaceId, name: seed.name, slug: seed.slug, plan: seed.plan },
   });
+  await tx.workspaceMember.createMany({
+    data: seed.members.map(([user, role]) => ({ workspaceId, userId: USERS[user].id, role })),
+  });
+  const labels = await tx.label.createManyAndReturn({
+    data: Object.entries(seed.labels).map(([name, color]) => ({ workspaceId, name, color })),
+  });
+
+  const ownerId = USERS[seed.members[0]![0]].id;
+  for (const { board: seedBoard, ...fields } of seed.projects) {
+    const project = await tx.project.create({ data: { workspaceId, ownerId, ...fields } });
+    const board = await tx.board.create({
+      data: {
+        workspaceId,
+        projectId: project.id,
+        name: seedBoard.name,
+        description: seedBoard.description,
+      },
+    });
+    const columns = await tx.column.createManyAndReturn({
+      data: COLUMNS.map((column, i) => ({
+        workspaceId,
+        boardId: board.id,
+        position: (i + 1) * POSITION_GAP,
+        ...column,
+      })),
+    });
+    for (const [i, seedTask] of seedBoard.tasks.entries()) {
+      const column = columns.find((c) => c.name === COLUMNS[seedTask.column]!.name)!;
+      const task = await tx.task.create({
+        data: {
+          workspaceId,
+          projectId: project.id,
+          boardId: board.id,
+          columnId: column.id,
+          title: seedTask.title,
+          description: seedTask.description,
+          priority: seedTask.priority,
+          status: column.taskStatus!,
+          completedAt: column.taskStatus === 'done' ? new Date() : null,
+          position: (i + 1) * POSITION_GAP,
+          assigneeId: USERS[seedTask.assignee].id,
+          reporterId: USERS[seedTask.reporter].id,
+        },
+      });
+      await indexTask(tx, task);
+      await tx.taskLabel.createMany({
+        data: labels
+          .filter((l) => seedTask.labels.includes(l.name))
+          .map((l) => ({ workspaceId, taskId: task.id, labelId: l.id })),
+      });
+      await tx.subtask.createMany({
+        data: (seedTask.subtasks ?? []).map((title, n) => ({
+          workspaceId,
+          taskId: task.id,
+          title,
+          completed: n === 0,
+          position: (n + 1) * POSITION_GAP,
+        })),
+      });
+      for (const [author, content] of seedTask.comments ?? []) {
+        const comment = await tx.comment.create({
+          data: { workspaceId, taskId: task.id, authorId: USERS[author].id, content },
+        });
+        await indexComment(tx, workspaceId, comment, task);
+      }
+    }
+  }
+}
+
+async function main(): Promise<void> {
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('The seed creates accounts with a public password: never run it in production');
+  }
+  const envFile = `${__dirname}/../../../.env`;
+  if (existsSync(envFile)) process.loadEnvFile(envFile);
+  const connectionString = process.env.DATABASE_ADMIN_URL;
+  if (!connectionString) throw new Error('DATABASE_ADMIN_URL is required');
+
+  const prisma = new PrismaClient({ adapter: new PrismaPg({ connectionString }) });
+  try {
+    const passwordHash = await hash(PASSWORD, 12);
+    await prisma.user.createMany({
+      data: Object.values(USERS).map((u) => ({ ...u, passwordHash, emailVerified: true })),
+      skipDuplicates: true,
+    });
+    for (const seed of WORKSPACES) {
+      await prisma.$transaction((tx) => seedWorkspace(tx, seed), { timeout: 30_000 });
+    }
+    console.log(`Seeded. Sign in as ${USERS.alice.email} with ${PASSWORD}`);
+  } finally {
+    await prisma.$disconnect();
+  }
+}
+
+main().catch((error: unknown) => {
+  console.error(error);
+  process.exit(1);
+});

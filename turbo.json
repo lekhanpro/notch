@@ -1,14 +1,17 @@
 {
   "$schema": "https://turbo.build/schema.json",
-  "globalDependencies": ["**/.env.*local"],
+  "globalDependencies": [".env"],
   "tasks": {
     "build": {
       "dependsOn": ["^build"],
-      "outputs": ["dist/**", ".next/**", "!.next/cache/**"]
+      "outputs": ["dist/**", ".next/**", "!.next/cache/**", "!.next/dev/**"],
+      "env": ["API_URL", "NEXT_PUBLIC_SOCKET_URL"]
     },
     "dev": {
       "cache": false,
-      "persistent": true
+      "persistent": true,
+      "dependsOn": ["^build"],
+      "passThroughEnv": ["API_URL", "NEXT_PUBLIC_SOCKET_URL", "PORT"]
     },
     "lint": {
       "dependsOn": ["^build"]
@@ -17,13 +20,19 @@
       "dependsOn": ["^build"]
     },
     "test:e2e": {
-      "dependsOn": ["build"]
+      "dependsOn": ["^build", "@notch/api#build"],
+      "cache": false
     },
     "check": {
       "dependsOn": ["^build"]
     },
     "clean": {
       "cache": false
+    },
+    "test:integration": {
+      "dependsOn": ["^build"],
+      "cache": false
     }
-  }
+  },
+  "globalPassThroughEnv": ["DATABASE_URL", "DATABASE_ADMIN_URL", "REDIS_URL", "CHROMIUM_PATH", "CI"]
 }

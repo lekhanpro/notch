@@ -30,13 +30,16 @@ pnpm-debug.log*
 
 # Testing
 coverage/
+test-results/
+playwright-report/
 .nyc_output/
 
-# Prisma
-apps/api/prisma/*.db
+# Prisma client, generated on install
+apps/api/src/generated/
 
 # Docker volumes
 infra/volumes/
 
-# Manus debug
-.manus-logs/
+# Next.js
+next-env.d.ts
+*.tsbuildinfo

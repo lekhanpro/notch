@@ -1,136 +1,158 @@
 'use client';
 
-import { useState } from 'react';
+import { useQuery } from '@tanstack/react-query';
+import { Feature, Plan, PLAN_LIMITS, PLANS } from '@notch/shared/entitlements';
+import type { BillingDto } from '@notch/shared/types';
+import { Check } from 'lucide-react';
+import { LoadError, LoadingCards, PageHeader } from '@/components/status';
+import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
-import { Badge } from '@/components/ui/badge';
-import { Separator } from '@/components/ui/separator';
-import { Check, CreditCard, Zap } from 'lucide-react';
-
-const PLANS = [
-  {
-    id: 'free',
-    name: 'Free',
-    price: 0,
-    features: ['5 members', '3 projects', '100MB storage', '50 AI queries/mo'],
-  },
-  {
-    id: 'pro',
-    name: 'Pro',
-    price: 12,
-    popular: true,
-    features: ['25 members', '20 projects', '5GB storage', '500 AI queries/mo', 'Advanced search'],
-  },
-  {
-    id: 'business',
-    name: 'Business',
-    price: 24,
-    features: [
-      '100 members',
-      'Unlimited projects',
-      '50GB storage',
-      '5,000 AI queries/mo',
-      'Custom roles',
-      'SSO (OIDC)',
-      'Audit export',
-    ],
-  },
-  {
-    id: 'enterprise',
-    name: 'Enterprise',
-    price: null,
-    features: [
-      'Unlimited everything',
-      'SAML SSO',
-      'Dedicated database',
-      'SLA',
-      'Priority support',
-      'IP allowlist',
-    ],
-  },
-];
+import { useAction, useWorkspace } from '@/hooks/use-workspace';
+import { api } from '@/lib/api';
+import { cn } from '@/lib/utils';
 
 export default function BillingPage() {
-  const [currentPlan] = useState('free');
+  const { path, key } = useWorkspace();
+  const {
+    data: billing,
+    error,
+    refetch,
+  } = useQuery({
+    queryKey: key('billing'),
+    queryFn: () => api.get<BillingDto>(`${path}/billing`),
+  });
+  // Both answer with the address of a page at Stripe.
+  const open = useAction(
+    ({ to, plan }: { to: 'checkout' | 'portal'; plan?: Plan }) =>
+      api.post<{ url: string }>(`${path}/billing/${to}`, plan && { plan }),
+    { refresh: [], onSuccess: ({ url }) => window.location.assign(url) },
+  );
+
+  if (error) return <LoadError error={error} retry={refetch} />;
+  if (!billing) {
+    return (
+      <div className="p-6">
+        <LoadingCards />
+      </div>
+    );
+  }
+  const { configured, plan: current, hasSubscription, usage } = billing;
+  const limits = PLAN_LIMITS[current];
+  const usageRows = [
+    { label: 'Members', used: usage.members, limit: limits[Feature.MAX_MEMBERS] },
+    { label: 'Projects', used: usage.projects, limit: limits[Feature.MAX_PROJECTS] },
+    {
+      label: 'AI queries this month',
+      used: usage.aiQueriesThisMonth,
+      limit: limits[Feature.AI_QUERIES_PER_MONTH],
+    },
+  ];
 
   return (
-    <div className="mx-auto max-w-4xl space-y-8 p-6">
-      <div>
-        <h1 className="text-2xl font-bold">Billing & Plans</h1>
-        <p className="text-muted-foreground">Manage your subscription and billing details.</p>
-      </div>
+    <div className="mx-auto max-w-5xl space-y-8 p-4 sm:p-6">
+      <PageHeader title="Billing" text="Your plan and what you use of it." />
 
-      <Card className="p-6">
-        <div className="flex items-center justify-between">
-          <div>
-            <h2 className="text-lg font-semibold">Current Plan</h2>
-            <p className="text-muted-foreground text-sm">
-              You are on the <span className="font-medium capitalize">{currentPlan}</span> plan.
-            </p>
-          </div>
-          <Badge variant="outline" className="text-sm capitalize">
-            {currentPlan}
-          </Badge>
+      <Card className="space-y-4 p-6">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <p>
+            You are on the <strong className="capitalize">{current}</strong> plan
+            {billing.status === 'past_due' && (
+              <Badge variant="warning" className="ml-2">
+                Payment failed
+              </Badge>
+            )}
+            {hasSubscription && billing.currentPeriodEnd && (
+              <span className="text-muted-foreground block text-sm">
+                Current period ends on {new Date(billing.currentPeriodEnd).toLocaleDateString()}
+              </span>
+            )}
+          </p>
+          {hasSubscription && (
+            <Button
+              variant="outline"
+              disabled={open.isPending}
+              onClick={() => open.mutate({ to: 'portal' })}
+            >
+              Manage subscription
+            </Button>
+          )}
         </div>
-
-        <Separator className="my-4" />
-
-        <div className="flex gap-3">
-          <Button variant="outline">
-            <CreditCard className="mr-2 h-4 w-4" />
-            Manage Payment Method
-          </Button>
-          <Button variant="outline">View Invoices</Button>
-        </div>
+        <dl className="grid gap-4 sm:grid-cols-3">
+          {usageRows.map(({ label, used, limit }) => (
+            <div key={label}>
+              <dt className="text-muted-foreground text-sm">{label}</dt>
+              <dd className="font-medium">
+                {used} of {formatLimit(limit)}
+              </dd>
+            </div>
+          ))}
+        </dl>
       </Card>
 
-      <div>
-        <h2 className="mb-4 text-xl font-bold">Available Plans</h2>
-        <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-4">
-          {PLANS.map((plan) => (
-            <Card
-              key={plan.id}
-              className={`relative p-6 ${plan.popular ? 'ring-primary ring-2' : ''}`}
-            >
-              {plan.popular && (
-                <Badge className="bg-primary absolute -top-3 left-1/2 -translate-x-1/2">
-                  <Zap className="mr-1 h-3 w-3" /> Popular
-                </Badge>
-              )}
-              <h3 className="text-lg font-bold">{plan.name}</h3>
-              <div className="mt-2">
-                {plan.price !== null ? (
-                  <span className="text-3xl font-bold">${plan.price}</span>
+      {!configured && (
+        <p className="text-muted-foreground text-sm">
+          Payments are not set up on this server, so plans cannot be bought here.
+        </p>
+      )}
+
+      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+        {PLANS.map(({ id, name, price }) => {
+          const isCurrent = id === current;
+          const buyable =
+            configured && !hasSubscription && !isCurrent && price !== null && price > 0;
+          return (
+            <Card key={id} className={cn('flex flex-col p-6', isCurrent && 'ring-primary ring-2')}>
+              <h2 className="font-bold">{name}</h2>
+              <p className="mt-2 min-h-9">
+                {price === null ? (
+                  <span className="text-lg font-medium">Not sold online</span>
                 ) : (
-                  <span className="text-lg font-medium">Custom</span>
+                  <>
+                    <span className="text-3xl font-bold">${price}</span>
+                    <span className="text-muted-foreground text-sm"> per user and month</span>
+                  </>
                 )}
-                {plan.price !== null && (
-                  <span className="text-muted-foreground">/user/mo</span>
-                )}
-              </div>
-              <ul className="mt-4 space-y-2">
-                {plan.features.map((feature) => (
-                  <li key={feature} className="flex items-center gap-2 text-sm">
-                    <Check className="text-primary h-4 w-4 shrink-0" />
+              </p>
+              <ul className="my-4 space-y-2 text-sm">
+                {planFeatures(id).map((feature) => (
+                  <li key={feature} className="flex gap-2">
+                    <Check className="text-primary mt-0.5 h-4 w-4 shrink-0" />
                     {feature}
                   </li>
                 ))}
               </ul>
-              <Button
-                className="mt-6 w-full"
-                variant={plan.id === currentPlan ? 'outline' : 'default'}
-                disabled={plan.id === currentPlan}
-              >
-                {plan.id === currentPlan
-                  ? 'Current Plan'
-                  : plan.price === null
-                    ? 'Contact Sales'
-                    : 'Upgrade'}
-              </Button>
+              {isCurrent && <p className="mt-auto text-sm font-medium">Your plan</p>}
+              {buyable && (
+                <Button
+                  className="mt-auto"
+                  disabled={open.isPending}
+                  onClick={() => open.mutate({ to: 'checkout', plan: id })}
+                >
+                  Choose {name}
+                </Button>
+              )}
             </Card>
-          ))}
-        </div>
+          );
+        })}
       </div>
     </div>
   );
+}
+
+function formatLimit(limit: number | boolean): string {
+  return limit === Infinity ? 'unlimited' : Number(limit).toLocaleString('en');
+}
+
+/** Read from the table the server enforces, so the page cannot promise anything else. */
+function planFeatures(plan: Plan): string[] {
+  const limits = PLAN_LIMITS[plan];
+  return [
+    `${formatLimit(limits[Feature.MAX_MEMBERS])} members`,
+    `${formatLimit(limits[Feature.MAX_PROJECTS])} projects`,
+    `${formatLimit(limits[Feature.MAX_BOARDS_PER_PROJECT])} boards per project`,
+    `${formatLimit(limits[Feature.AI_QUERIES_PER_MONTH])} AI queries per month`,
+    ...(limits[Feature.GUEST_ACCESS] ? ['Guests'] : []),
+    ...(limits[Feature.AUDIT_LOG] ? ['Audit log'] : []),
+  ];
 }

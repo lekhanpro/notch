@@ -1,254 +1,218 @@
-"use client";
+'use client';
 
-import { useEffect, useState, useCallback } from "react";
-import { useRouter } from "next/navigation";
-import { Command } from "cmdk";
+import { useMutation, useQuery } from '@tanstack/react-query';
+import type { AskDto, SearchHitDto } from '@notch/shared/types';
+import { Command } from 'cmdk';
 import {
-  LayoutDashboard,
-  FolderKanban,
+  CheckSquare,
   Columns3,
-  Users,
-  Settings,
-  Plus,
+  FolderKanban,
+  LayoutDashboard,
+  Loader2,
+  MessageSquare,
   Search,
-  ArrowRight,
-  Sun,
-  Moon,
-  Keyboard,
-  Bell,
-} from "lucide-react";
-import { useTheme } from "next-themes";
-import { useWorkspaceStore } from "@/store/workspace-store";
+  Sparkles,
+  type LucideIcon,
+} from 'lucide-react';
+import { useRouter } from 'next/navigation';
+import { useEffect, useState } from 'react';
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog';
+import { useProjects, useWorkspace } from '@/hooks/use-workspace';
+import { api } from '@/lib/api';
 
-export function CommandPalette() {
-  const router = useRouter();
-  const { theme, setTheme } = useTheme();
-  const { currentWorkspace, boards, projects } = useWorkspaceStore();
-  const [open, setOpen] = useState(false);
-  const workspaceSlug = currentWorkspace?.slug ?? "default";
+interface Props {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+}
 
-  const toggle = useCallback(() => {
-    setOpen((prev) => !prev);
-  }, []);
-
+export function CommandPalette({ open, onOpenChange }: Props) {
   useEffect(() => {
-    function handleKeyDown(e: KeyboardEvent) {
-      if ((e.ctrlKey || e.metaKey) && e.key === "k") {
-        e.preventDefault();
-        toggle();
-      }
-      if (e.key === "Escape" && open) {
-        setOpen(false);
+    function onKeyDown(event: KeyboardEvent) {
+      if ((event.ctrlKey || event.metaKey) && event.key === 'k') {
+        event.preventDefault();
+        onOpenChange(!open);
       }
     }
-
-    document.addEventListener("keydown", handleKeyDown);
-    return () => document.removeEventListener("keydown", handleKeyDown);
-  }, [open, toggle]);
-
-  function runCommand(command: () => void) {
-    setOpen(false);
-    command();
-  }
-
-  if (!open) return null;
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [open, onOpenChange]);
 
   return (
-    <div className="fixed inset-0 z-50" data-testid="cmd-palette-open">
-      {/* Backdrop */}
-      <div
-        className="fixed inset-0 bg-black/50 backdrop-blur-sm"
-        onClick={() => setOpen(false)}
-        aria-hidden="true"
-      />
-
-      {/* Command dialog */}
-      <div className="fixed left-1/2 top-[20%] z-50 w-full max-w-lg -translate-x-1/2">
-        <Command
-          className="rounded-xl border bg-popover shadow-2xl"
-          data-testid="cmd-palette-dialog"
-          label="Command palette"
-        >
-          <div className="flex items-center border-b px-3">
-            <Search className="mr-2 h-4 w-4 shrink-0 text-muted-foreground" />
-            <Command.Input
-              placeholder="Type a command or search..."
-              className="flex h-12 w-full bg-transparent py-3 text-sm outline-none placeholder:text-muted-foreground disabled:cursor-not-allowed disabled:opacity-50"
-              data-testid="cmd-palette-input"
-              autoFocus
-            />
-          </div>
-
-          <Command.List className="max-h-80 overflow-y-auto p-2">
-            <Command.Empty className="py-6 text-center text-sm text-muted-foreground">
-              No results found.
-            </Command.Empty>
-
-            {/* Navigation */}
-            <Command.Group heading="Navigation" className="px-1 py-2 [&_[cmdk-group-heading]]:px-2 [&_[cmdk-group-heading]]:py-1.5 [&_[cmdk-group-heading]]:text-xs [&_[cmdk-group-heading]]:font-semibold [&_[cmdk-group-heading]]:text-muted-foreground">
-              <CommandItem
-                onSelect={() => runCommand(() => router.push(`/${workspaceSlug}`))}
-                icon={LayoutDashboard}
-                label="Go to Dashboard"
-                shortcut="G H"
-              />
-              <CommandItem
-                onSelect={() => runCommand(() => router.push(`/${workspaceSlug}/projects`))}
-                icon={FolderKanban}
-                label="Go to Projects"
-              />
-              <CommandItem
-                onSelect={() => runCommand(() => router.push(`/${workspaceSlug}/settings`))}
-                icon={Settings}
-                label="Go to Settings"
-                shortcut="G S"
-              />
-              <CommandItem
-                onSelect={() => runCommand(() => router.push(`/${workspaceSlug}/settings/members`))}
-                icon={Users}
-                label="Go to Members"
-              />
-              <CommandItem
-                onSelect={() => runCommand(() => router.push("/notifications"))}
-                icon={Bell}
-                label="Go to Notifications"
-                shortcut="G N"
-              />
-            </Command.Group>
-
-            {/* Actions */}
-            <Command.Group heading="Actions" className="px-1 py-2 [&_[cmdk-group-heading]]:px-2 [&_[cmdk-group-heading]]:py-1.5 [&_[cmdk-group-heading]]:text-xs [&_[cmdk-group-heading]]:font-semibold [&_[cmdk-group-heading]]:text-muted-foreground">
-              <CommandItem
-                onSelect={() => runCommand(() => {})}
-                icon={Plus}
-                label="Create new task"
-                shortcut="Ctrl+N"
-              />
-              <CommandItem
-                onSelect={() => runCommand(() => {})}
-                icon={Plus}
-                label="Create new project"
-                shortcut="Ctrl+Shift+N"
-              />
-              <CommandItem
-                onSelect={() => runCommand(() => {})}
-                icon={Users}
-                label="Invite member"
-              />
-            </Command.Group>
-
-            {/* Boards */}
-            {boards.length > 0 && (
-              <Command.Group heading="Boards" className="px-1 py-2 [&_[cmdk-group-heading]]:px-2 [&_[cmdk-group-heading]]:py-1.5 [&_[cmdk-group-heading]]:text-xs [&_[cmdk-group-heading]]:font-semibold [&_[cmdk-group-heading]]:text-muted-foreground">
-                {boards.map((board) => (
-                  <CommandItem
-                    key={board.id}
-                    onSelect={() =>
-                      runCommand(() =>
-                        router.push(`/${workspaceSlug}/boards/${board.id}`)
-                      )
-                    }
-                    icon={Columns3}
-                    label={board.name}
-                    description={board.projectName}
-                  />
-                ))}
-              </Command.Group>
-            )}
-
-            {/* Projects */}
-            {projects.length > 0 && (
-              <Command.Group heading="Projects" className="px-1 py-2 [&_[cmdk-group-heading]]:px-2 [&_[cmdk-group-heading]]:py-1.5 [&_[cmdk-group-heading]]:text-xs [&_[cmdk-group-heading]]:font-semibold [&_[cmdk-group-heading]]:text-muted-foreground">
-                {projects.map((project) => (
-                  <CommandItem
-                    key={project.id}
-                    onSelect={() =>
-                      runCommand(() =>
-                        router.push(`/${workspaceSlug}/projects`)
-                      )
-                    }
-                    icon={FolderKanban}
-                    label={project.name}
-                    description={project.description ?? undefined}
-                  />
-                ))}
-              </Command.Group>
-            )}
-
-            {/* Settings */}
-            <Command.Group heading="Settings" className="px-1 py-2 [&_[cmdk-group-heading]]:px-2 [&_[cmdk-group-heading]]:py-1.5 [&_[cmdk-group-heading]]:text-xs [&_[cmdk-group-heading]]:font-semibold [&_[cmdk-group-heading]]:text-muted-foreground">
-              <CommandItem
-                onSelect={() =>
-                  runCommand(() => setTheme(theme === "dark" ? "light" : "dark"))
-                }
-                icon={theme === "dark" ? Sun : Moon}
-                label={theme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
-              />
-              <CommandItem
-                onSelect={() => runCommand(() => {})}
-                icon={Keyboard}
-                label="Keyboard shortcuts"
-                shortcut="Ctrl+/"
-              />
-            </Command.Group>
-          </Command.List>
-
-          {/* Footer */}
-          <div className="flex items-center justify-between border-t px-3 py-2">
-            <div className="flex items-center gap-2 text-xs text-muted-foreground">
-              <kbd className="rounded border bg-muted px-1.5 py-0.5 font-mono text-[10px]">
-                ↑↓
-              </kbd>
-              <span>Navigate</span>
-              <kbd className="rounded border bg-muted px-1.5 py-0.5 font-mono text-[10px]">
-                ↵
-              </kbd>
-              <span>Select</span>
-              <kbd className="rounded border bg-muted px-1.5 py-0.5 font-mono text-[10px]">
-                Esc
-              </kbd>
-              <span>Close</span>
-            </div>
-          </div>
-        </Command>
-      </div>
-    </div>
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="top-[10%] translate-y-0 gap-0 p-0" data-testid="cmd-palette-dialog">
+        <DialogTitle className="sr-only">Search</DialogTitle>
+        <DialogDescription className="sr-only">
+          Find pages, boards, tasks and comments, or ask a question
+        </DialogDescription>
+        <Palette close={() => onOpenChange(false)} />
+      </DialogContent>
+    </Dialog>
   );
 }
 
-function CommandItem({
-  onSelect,
+function Palette({ close }: { close: () => void }) {
+  const router = useRouter();
+  const { slug, path, key, can } = useWorkspace();
+  const { data: projects = [] } = useProjects();
+  const [input, setInput] = useState('');
+  const query = useDebounced(input.trim(), 250);
+  const searches = query.length >= 2 && can('ai:read');
+
+  const { data: hits = [], isFetching } = useQuery({
+    queryKey: key('search', query),
+    queryFn: () =>
+      api.get<SearchHitDto[]>(`${path}/ai/search?limit=8&q=${encodeURIComponent(query)}`),
+    enabled: searches,
+  });
+  const ask = useMutation({
+    mutationFn: (question: string) => api.post<AskDto>(`${path}/ai/ask`, { query: question }),
+  });
+
+  const matches = (label: string) => label.toLowerCase().includes(input.trim().toLowerCase());
+  const go = (href: string) => {
+    close();
+    router.push(href);
+  };
+  const openTask = (hit: SearchHitDto) => go(`/${slug}/boards/${hit.boardId}?task=${hit.taskId}`);
+
+  const pages = [
+    { label: 'Dashboard', href: `/${slug}`, icon: LayoutDashboard },
+    { label: 'Projects', href: `/${slug}/projects`, icon: FolderKanban },
+    ...projects.flatMap((project) =>
+      project.boards.map((board) => ({
+        label: board.name,
+        detail: project.name,
+        href: `/${slug}/boards/${board.id}`,
+        icon: Columns3,
+      })),
+    ),
+  ].filter((page) => matches(page.label));
+  const sources = ask.data?.sources ?? [];
+
+  return (
+    <Command shouldFilter={false} label="Search" className="min-w-0">
+      <div className="flex items-center border-b px-3 pr-10">
+        <Search className="text-muted-foreground mr-2 h-4 w-4 shrink-0" />
+        <Command.Input
+          value={input}
+          onValueChange={(value) => {
+            setInput(value);
+            ask.reset();
+          }}
+          placeholder="Search or ask…"
+          className="placeholder:text-muted-foreground h-12 flex-1 bg-transparent text-sm outline-none"
+          data-testid="cmd-palette-input"
+        />
+        {(isFetching || ask.isPending) && <Loader2 className="h-4 w-4 animate-spin" />}
+      </div>
+
+      <Command.List className="max-h-[60dvh] overflow-y-auto p-2">
+        {ask.data ? (
+          <div data-testid="ask-answer">
+            <p className="p-2 text-sm whitespace-pre-wrap">
+              {ask.data.answer ??
+                (sources.length > 0
+                  ? 'No AI model is set up on this server. These items match your question:'
+                  : 'Nothing in this workspace matches your question.')}
+            </p>
+            <Command.Group heading={sources.length > 0 ? 'Sources' : undefined} className={GROUP}>
+              {sources.map((hit, i) => (
+                <Item
+                  key={hit.entityId}
+                  value={hit.entityId}
+                  icon={hit.entityType === 'task' ? CheckSquare : MessageSquare}
+                  label={`[${i + 1}] ${hit.content}`}
+                  onSelect={() => openTask(hit)}
+                />
+              ))}
+            </Command.Group>
+          </div>
+        ) : (
+          <>
+            <Command.Empty className="text-muted-foreground py-6 text-center text-sm">
+              Nothing found
+            </Command.Empty>
+            {searches && hits.length > 0 && (
+              <Command.Group heading="Tasks and comments" className={GROUP}>
+                {hits.map((hit) => (
+                  <Item
+                    key={hit.entityId}
+                    value={hit.entityId}
+                    icon={hit.entityType === 'task' ? CheckSquare : MessageSquare}
+                    label={hit.content}
+                    onSelect={() => openTask(hit)}
+                  />
+                ))}
+              </Command.Group>
+            )}
+            {pages.length > 0 && (
+              <Command.Group heading="Go to" className={GROUP}>
+                {pages.map((page) => (
+                  <Item
+                    key={page.href}
+                    value={page.href}
+                    {...page}
+                    onSelect={() => go(page.href)}
+                  />
+                ))}
+              </Command.Group>
+            )}
+            {query.length >= 2 && can('ai:create') && (
+              <Command.Group heading="Ask" className={GROUP}>
+                <Item
+                  value="ask"
+                  icon={Sparkles}
+                  label={`Ask: ${query}`}
+                  onSelect={() => ask.mutate(query)}
+                />
+              </Command.Group>
+            )}
+          </>
+        )}
+        {ask.error && (
+          <p role="alert" className="text-destructive p-2 text-sm">
+            {ask.error.message}
+          </p>
+        )}
+      </Command.List>
+    </Command>
+  );
+}
+
+const GROUP =
+  '[&_[cmdk-group-heading]]:text-muted-foreground px-1 py-1 [&_[cmdk-group-heading]]:px-2 [&_[cmdk-group-heading]]:py-1.5 [&_[cmdk-group-heading]]:text-xs [&_[cmdk-group-heading]]:font-semibold';
+
+function Item({
+  value,
   icon: Icon,
   label,
-  description,
-  shortcut,
+  detail,
+  onSelect,
 }: {
-  onSelect: () => void;
-  icon: React.ComponentType<{ className?: string }>;
+  value: string;
+  icon: LucideIcon;
   label: string;
-  description?: string;
-  shortcut?: string;
+  detail?: string;
+  onSelect: () => void;
 }) {
   return (
     <Command.Item
+      value={value}
       onSelect={onSelect}
-      className="flex cursor-pointer items-center gap-3 rounded-lg px-2 py-2.5 text-sm outline-none aria-selected:bg-accent aria-selected:text-accent-foreground data-[disabled=true]:pointer-events-none data-[disabled=true]:opacity-50"
-      data-testid={`cmd-palette-item-${label.toLowerCase().replace(/\s+/g, "-")}`}
+      className="aria-selected:bg-accent aria-selected:text-accent-foreground flex cursor-pointer items-center gap-3 rounded-lg px-2 py-2.5 text-sm outline-none"
     >
-      <Icon className="h-4 w-4 shrink-0 text-muted-foreground" />
-      <div className="flex flex-1 items-center gap-2 overflow-hidden">
-        <span className="truncate">{label}</span>
-        {description && (
-          <span className="truncate text-xs text-muted-foreground">
-            {description}
-          </span>
-        )}
-      </div>
-      {shortcut && (
-        <kbd className="ml-auto shrink-0 rounded border bg-muted px-1.5 py-0.5 text-[10px] font-mono text-muted-foreground">
-          {shortcut}
-        </kbd>
-      )}
+      <Icon className="text-muted-foreground h-4 w-4 shrink-0" />
+      <span className="truncate">{label}</span>
+      {detail && <span className="text-muted-foreground truncate text-xs">{detail}</span>}
     </Command.Item>
   );
+}
+
+function useDebounced(value: string, ms: number): string {
+  const [debounced, setDebounced] = useState(value);
+  useEffect(() => {
+    const timer = setTimeout(() => setDebounced(value), ms);
+    return () => clearTimeout(timer);
+  }, [value, ms]);
+  return debounced;
 }

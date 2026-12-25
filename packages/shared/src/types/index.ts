@@ -1,297 +1,217 @@
-// ── Domain Entity Types ──
+// ── API contract ──
+//
+// What the API sends to the web app, after JSON serialisation (dates are ISO strings).
 
+import type { Plan } from '../entitlements';
 import type { Role } from '../rbac';
-
-// ── Base Types ──
-
-export interface Timestamps {
-  createdAt: Date;
-  updatedAt: Date;
-}
-
-export interface SoftDeletable {
-  deletedAt: Date | null;
-}
-
-export interface TenantScoped {
-  workspaceId: string;
-}
-
-// ── User & Auth ──
-
-export interface User extends Timestamps {
-  id: string;
-  email: string;
-  name: string;
-  avatarUrl: string | null;
-  passwordHash: string | null;
-  emailVerified: boolean;
-  lastLoginAt: Date | null;
-}
-
-export interface Session {
-  id: string;
-  userId: string;
-  expiresAt: Date;
-  createdAt: Date;
-}
-
-export interface OAuthAccount {
-  id: string;
-  userId: string;
-  provider: 'google' | 'github';
-  providerAccountId: string;
-  createdAt: Date;
-}
-
-// ── Workspace (Tenant) ──
-
-export interface Workspace extends Timestamps, SoftDeletable {
-  id: string;
-  name: string;
-  slug: string;
-  logoUrl: string | null;
-  plan: Plan;
-  stripeCustomerId: string | null;
-  stripeSubscriptionId: string | null;
-}
-
-export interface WorkspaceMember extends Timestamps, TenantScoped {
-  id: string;
-  userId: string;
-  role: Role;
-  customRoleId: string | null;
-  user?: User;
-}
-
-export interface WorkspaceInvite extends Timestamps, TenantScoped {
-  id: string;
-  email: string;
-  role: Role;
-  invitedById: string;
-  acceptedAt: Date | null;
-  expiresAt: Date;
-}
-
-// ── Project ──
-
-export interface Project extends Timestamps, SoftDeletable, TenantScoped {
-  id: string;
-  name: string;
-  description: string | null;
-  color: string;
-  ownerId: string;
-}
-
-export interface ProjectMember extends Timestamps, TenantScoped {
-  id: string;
-  projectId: string;
-  userId: string;
-  role: 'admin' | 'member' | 'viewer';
-}
-
-// ── Board & Column ──
-
-export interface Board extends Timestamps, SoftDeletable, TenantScoped {
-  id: string;
-  projectId: string;
-  name: string;
-  description: string | null;
-  columns?: Column[];
-}
-
-export interface Column extends Timestamps, TenantScoped {
-  id: string;
-  boardId: string;
-  name: string;
-  position: number;
-  color: string | null;
-  wipLimit: number | null;
-  tasks?: Task[];
-}
-
-// ── Task ──
 
 export type Priority = 'urgent' | 'high' | 'medium' | 'low' | 'none';
 export type TaskStatus = 'todo' | 'in_progress' | 'in_review' | 'done' | 'cancelled';
 
-export interface Task extends Timestamps, SoftDeletable, TenantScoped {
+export interface PersonDto {
   id: string;
-  columnId: string;
-  boardId: string;
-  projectId: string;
-  title: string;
+  name: string;
+  avatarUrl: string | null;
+}
+
+export interface SessionDto extends PersonDto {
+  email: string;
+  emailVerified: boolean;
+  workspaces: WorkspaceDto[];
+  invites: PendingInviteDto[];
+}
+
+export interface AuthProvidersDto {
+  google: boolean;
+  github: boolean;
+  magicLink: boolean;
+}
+
+export interface WorkspaceDto {
+  id: string;
+  name: string;
+  slug: string;
+  plan: Plan;
+  role: Role;
+}
+
+export interface WorkspaceOverviewDto {
+  counts: { projects: number; tasks: number; inProgress: number; completedThisWeek: number };
+  recentTasks: TaskSummaryDto[];
+}
+
+export interface PendingInviteDto {
+  id: string;
+  role: Role;
+  expiresAt: string;
+  workspace: { name: string };
+}
+
+export interface MemberDto {
+  id: string;
+  userId: string;
+  role: Role;
+  user: PersonDto & { email: string };
+}
+
+export interface InviteDto {
+  id: string;
+  email: string;
+  role: Role;
+  expiresAt: string;
+}
+
+export interface ProjectDto {
+  id: string;
+  name: string;
   description: string | null;
-  position: number;
-  priority: Priority;
-  status: TaskStatus;
-  assigneeId: string | null;
-  reporterId: string;
-  dueDate: Date | null;
-  startDate: Date | null;
-  estimatedHours: number | null;
-  labels?: Label[];
-  subtasks?: Subtask[];
-  comments?: Comment[];
-  assignee?: User;
-  reporter?: User;
+  color: string;
+  taskCount: number;
+  completedTasks: number;
+  boards: Array<{ id: string; name: string }>;
+  updatedAt: string;
 }
 
-export interface Subtask extends Timestamps, TenantScoped {
-  id: string;
-  taskId: string;
-  title: string;
-  completed: boolean;
-  position: number;
-  assigneeId: string | null;
-}
-
-export interface ChecklistItem extends Timestamps, TenantScoped {
-  id: string;
-  taskId: string;
-  title: string;
-  completed: boolean;
-  position: number;
-}
-
-// ── Labels ──
-
-export interface Label extends Timestamps, TenantScoped {
+export interface LabelDto {
   id: string;
   name: string;
   color: string;
 }
 
-export interface TaskLabel {
-  taskId: string;
-  labelId: string;
+export interface TaskCardDto {
+  id: string;
+  columnId: string;
+  title: string;
+  description: string | null;
+  priority: Priority;
+  status: TaskStatus;
+  dueDate: string | null;
+  assignee: PersonDto | null;
+  labels: LabelDto[];
+  subtaskCount: number;
+  subtaskCompleted: number;
+  commentCount: number;
 }
 
-// ── Comment & Attachment ──
+export interface TaskSummaryDto {
+  id: string;
+  title: string;
+  priority: Priority;
+  status: TaskStatus;
+  boardId: string;
+  boardName: string;
+  assignee: PersonDto | null;
+  updatedAt: string;
+}
 
-export interface Comment extends Timestamps, SoftDeletable, TenantScoped {
+export interface ColumnDto {
+  id: string;
+  name: string;
+  color: string | null;
+  wipLimit: number | null;
+  taskStatus: TaskStatus | null;
+  tasks: TaskCardDto[];
+}
+
+export interface BoardDto {
+  id: string;
+  name: string;
+  description: string | null;
+  project: { id: string; name: string; color: string };
+  columns: ColumnDto[];
+}
+
+export interface SubtaskDto {
+  id: string;
+  title: string;
+  completed: boolean;
+}
+
+export interface CommentDto {
   id: string;
   taskId: string;
-  authorId: string;
-  parentId: string | null;
   content: string;
-  editedAt: Date | null;
-  author?: User;
-  replies?: Comment[];
+  author: PersonDto;
+  editedAt: string | null;
+  createdAt: string;
+  replies: CommentDto[];
 }
 
-export interface Attachment extends Timestamps, TenantScoped {
-  id: string;
-  taskId: string | null;
-  commentId: string | null;
-  uploadedById: string;
-  fileName: string;
-  fileUrl: string;
-  fileSize: number;
-  mimeType: string;
+export interface TaskDetailDto extends TaskCardDto {
+  boardId: string;
+  projectId: string;
+  reporter: PersonDto;
+  subtasks: SubtaskDto[];
+  checklist: SubtaskDto[];
+  comments: CommentDto[];
 }
 
-// ── Notification ──
-
-export type NotificationType =
-  | 'task_assigned'
-  | 'task_mentioned'
-  | 'task_updated'
-  | 'task_commented'
-  | 'task_due_soon'
-  | 'invite_received'
-  | 'project_added';
-
-export interface Notification extends Timestamps, TenantScoped {
+export interface NotificationDto {
   id: string;
-  userId: string;
-  type: NotificationType;
+  type: 'task_assigned' | 'task_commented';
   title: string;
   body: string;
   entityType: string | null;
   entityId: string | null;
-  readAt: Date | null;
+  boardId: string | null;
+  readAt: string | null;
+  createdAt: string;
 }
 
-// ── Audit Log ──
-
-export interface AuditLog extends TenantScoped {
+export interface AuditLogDto {
   id: string;
-  userId: string;
   action: string;
   entityType: string;
   entityId: string;
-  before: Record<string, unknown> | null;
   after: Record<string, unknown> | null;
-  ipAddress: string | null;
-  userAgent: string | null;
-  timestamp: Date;
+  timestamp: string;
+  user: PersonDto;
 }
 
-// ── Billing ──
-
-export type Plan = 'free' | 'pro' | 'business' | 'enterprise';
-export type SubscriptionStatus = 'active' | 'past_due' | 'canceled' | 'trialing' | 'unpaid';
-
-export interface BillingCustomer extends Timestamps {
-  id: string;
-  workspaceId: string;
-  stripeCustomerId: string;
-  stripeSubscriptionId: string | null;
+export interface BillingDto {
+  /** False when the server has no Stripe key: plans are shown but cannot be bought. */
+  configured: boolean;
   plan: Plan;
-  status: SubscriptionStatus;
-  trialEndsAt: Date | null;
-  currentPeriodEnd: Date | null;
+  status: string;
+  currentPeriodEnd: string | null;
+  hasSubscription: boolean;
+  usage: { members: number; projects: number; aiQueriesThisMonth: number };
 }
 
-export interface ProcessedWebhookEvent {
-  id: string;
-  stripeEventId: string;
-  eventType: string;
-  processedAt: Date;
-}
-
-// ── AI / RAG ──
-
-export interface DocumentChunk extends TenantScoped {
-  id: string;
-  entityType: 'task' | 'comment' | 'attachment';
+export interface SearchHitDto {
+  entityType: 'task' | 'comment';
   entityId: string;
+  taskId: string;
+  boardId: string;
   content: string;
-  embedding: number[];
-  metadata: Record<string, unknown>;
-  createdAt: Date;
-  updatedAt: Date;
 }
 
-// ── Pagination ──
-
-export interface PaginationParams {
-  page?: number;
-  limit?: number;
-  sortBy?: string;
-  sortOrder?: 'asc' | 'desc';
+export interface AskDto {
+  /** Null when no chat model is configured: only the sources are returned. */
+  answer: string | null;
+  sources: SearchHitDto[];
 }
 
-export interface PaginatedResponse<T> {
-  data: T[];
-  meta: {
-    total: number;
-    page: number;
-    limit: number;
-    totalPages: number;
-  };
+// ── Realtime ──
+
+export interface PresenceDto extends PersonDto {
+  boardId: string;
 }
 
-// ── API Response ──
+// ── Envelope ──
 
-export interface ApiResponse<T = unknown> {
-  success: boolean;
-  data?: T;
-  error?: {
-    code: string;
-    message: string;
-    details?: unknown;
-  };
-  requestId?: string;
+export interface PageMeta {
+  total: number;
+  page: number;
+  limit: number;
+  totalPages: number;
 }
+
+export type ApiResponse<T> =
+  | { success: true; data: T; meta?: PageMeta }
+  | {
+      success: false;
+      error: { code: string; message: string; details?: unknown };
+      statusCode: number;
+      requestId: string;
+    };

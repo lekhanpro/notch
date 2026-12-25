@@ -553,38 +553,38 @@
       <div class="fade-up">
         <div class="section-label">Features</div>
         <h2 class="section-title">Everything you need to ship</h2>
-        <p class="section-desc">Production-ready from day one. Multi-tenant isolation, real-time collaboration, billing, and AI — all wired together.</p>
+        <p class="section-desc">Multi-tenant isolation, real-time collaboration, billing, and AI — all wired together.</p>
       </div>
       <div class="features-grid">
         <div class="feature-card fade-up">
           <div class="feature-icon icon-purple">&#128737;</div>
           <h3>Multi-Tenant Isolation</h3>
-          <p>Postgres Row-Level Security enforced at the database layer. Every query scoped by workspace. Cache and vector indexes namespaced per tenant.</p>
+          <p>Postgres Row-Level Security enforced at the database layer. Every query scoped by workspace. Search and vectors are covered by the same policies.</p>
         </div>
         <div class="feature-card fade-up" style="transition-delay: 0.1s;">
           <div class="feature-icon icon-green">&#9889;</div>
           <h3>Real-Time Collaboration</h3>
-          <p>Socket.IO with Redis pub/sub for live board updates, presence indicators, and typing notifications. Scales horizontally across instances.</p>
+          <p>Socket.IO with Redis pub/sub for live board updates, presence indicators, and typing notifications.</p>
         </div>
         <div class="feature-card fade-up" style="transition-delay: 0.2s;">
           <div class="feature-icon icon-pink">&#129302;</div>
           <h3>AI-Powered RAG</h3>
-          <p>Semantic search with pgvector + hybrid retrieval. Permission-aware AI that never leaks cross-tenant data. Ask your workspace anything.</p>
+          <p>Semantic search with pgvector + hybrid retrieval. Retrieval stays inside your workspace. Ask your workspace anything.</p>
         </div>
         <div class="feature-card fade-up" style="transition-delay: 0.05s;">
           <div class="feature-icon icon-blue">&#128179;</div>
           <h3>Stripe Billing</h3>
-          <p>Subscriptions, trials, metered billing. Idempotent webhook handling with state machine. Entitlements cached and enforced server-side.</p>
+          <p>Subscriptions, trials and the customer portal. Idempotent, order-safe webhook handling. Plan limits enforced server-side.</p>
         </div>
         <div class="feature-card fade-up" style="transition-delay: 0.15s;">
           <div class="feature-icon icon-amber">&#128272;</div>
           <h3>RBAC + Audit Logs</h3>
-          <p>Owner, Admin, Member, Guest roles with granular permissions. Custom roles for enterprise. Immutable audit trail for every mutation.</p>
+          <p>Owner, Admin, Member, Guest roles with granular permissions. Append-only audit trail for every mutation in a workspace.</p>
         </div>
         <div class="feature-card fade-up" style="transition-delay: 0.25s;">
           <div class="feature-icon icon-red">&#128736;</div>
-          <h3>Background Jobs</h3>
-          <p>BullMQ workers for notification fanout, embedding indexing, billing sync, and retention cleanup. Retry policies with dead-letter queues.</p>
+          <h3>Notifications</h3>
+          <p>In-app notifications for new assignments and for comments on your tasks, delivered live to every open tab.</p>
         </div>
       </div>
     </div>
@@ -601,7 +601,7 @@
       <div class="arch-grid">
         <div class="arch-card fade-up">
           <div class="arch-icon">&#9651;</div>
-          <h4>Next.js 15</h4>
+          <h4>Next.js 16</h4>
           <p>App Router, RSC, TypeScript</p>
         </div>
         <div class="arch-card fade-up" style="transition-delay: 0.05s;">
@@ -617,7 +617,7 @@
         <div class="arch-card fade-up" style="transition-delay: 0.15s;">
           <div class="arch-icon">&#128293;</div>
           <h4>Redis</h4>
-          <p>Sessions, PubSub, BullMQ</p>
+          <p>Sessions, PubSub</p>
         </div>
         <div class="arch-card fade-up" style="transition-delay: 0.2s;">
           <div class="arch-icon">&#128268;</div>
@@ -658,7 +658,7 @@
           <ul class="plan-features">
             <li>5 members</li>
             <li>3 projects</li>
-            <li>100MB storage</li>
+            <li>3 boards per project</li>
             <li>50 AI queries/mo</li>
           </ul>
           <a href="https://github.com/lekhanpro/notch" class="btn btn-outline" target="_blank">Get Started</a>
@@ -670,9 +670,9 @@
           <ul class="plan-features">
             <li>25 members</li>
             <li>20 projects</li>
-            <li>5GB storage</li>
+            <li>10 boards per project</li>
             <li>500 AI queries/mo</li>
-            <li>Advanced search</li>
+            <li>Guests + audit log</li>
           </ul>
           <a href="https://github.com/lekhanpro/notch" class="btn btn-primary" target="_blank">Start Free Trial</a>
         </div>
@@ -681,10 +681,10 @@
           <div class="plan-price">$24 <span>/user/mo</span></div>
           <ul class="plan-features">
             <li>100 members</li>
-            <li>Unlimited projects</li>
-            <li>50GB storage</li>
-            <li>Custom roles + SSO</li>
-            <li>Audit log export</li>
+            <li>100 projects</li>
+            <li>50 boards per project</li>
+            <li>5,000 AI queries/mo</li>
+            <li>Guests + audit log</li>
           </ul>
           <a href="https://github.com/lekhanpro/notch" class="btn btn-outline" target="_blank">Contact Sales</a>
         </div>
@@ -692,11 +692,10 @@
           <div class="plan-name">Enterprise</div>
           <div class="plan-price">Custom</div>
           <ul class="plan-features">
-            <li>Unlimited everything</li>
-            <li>Dedicated database</li>
-            <li>SAML SSO</li>
-            <li>SLA + priority support</li>
-            <li>IP allowlist</li>
+            <li>Unlimited members</li>
+            <li>Unlimited projects and boards</li>
+            <li>Unlimited AI queries</li>
+            <li>Guests + audit log</li>
           </ul>
           <a href="https://github.com/lekhanpro/notch" class="btn btn-outline" target="_blank">Talk to Us</a>
         </div>
@@ -722,7 +721,7 @@
   <!-- Footer -->
   <footer>
     <div class="container">
-      <p>&copy; 2025 Notch. Open source under MIT license.</p>
+      <p>&copy; 2025 Notch.</p>
       <div class="footer-links">
         <a href="https://github.com/lekhanpro/notch" target="_blank">GitHub</a>
         <a href="https://github.com/lekhanpro/notch/blob/main/docs/architecture.md" target="_blank">Docs</a>

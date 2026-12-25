@@ -4,6 +4,9 @@
 
 Accepted
 
+> **What was built.** This record predates the code, and its samples are design sketches. Implemented on `customer.subscription.*` events. The entitlement cache and the reconciliation job are not.
+> See [architecture.md](../architecture.md) for the current state.
+
 ## Context
 
 Notch operates a subscription-based SaaS model with multiple pricing tiers. Billing must handle:

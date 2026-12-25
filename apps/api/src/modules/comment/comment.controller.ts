@@ -1,79 +1,48 @@
+import { Body, Controller, Delete, HttpCode, Patch, Post } from '@nestjs/common';
+import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import {
-  Controller,
-  Get,
-  Post,
-  Patch,
-  Delete,
-  Body,
-  Param,
-  Query,
-  Req,
-  UseGuards,
-  HttpCode,
-  HttpStatus,
-} from '@nestjs/common';
-import { ApiTags, ApiOperation } from '@nestjs/swagger';
+  createCommentSchema,
+  updateCommentSchema,
+  type CreateCommentInput,
+} from '@notch/shared/validation';
+import {
+  CurrentTenant,
+  RequirePermission,
+  type Tenant,
+} from '../../common/access/access.decorators';
+import { IdParam, ZodPipe } from '../../common/zod.pipe';
 import { CommentService } from './comment.service';
-import { AuthenticatedGuard } from '../../common/guards/authenticated.guard';
-import { RbacGuard } from '../../common/guards/rbac.guard';
-import { RequirePermission } from '../../common/decorators/require-permission.decorator';
 
-@ApiTags('Comments')
+/** Whoever may write comments may edit and delete their own; the service checks authorship. */
+@ApiTags('comments')
 @Controller('workspaces/:workspaceId/comments')
-@UseGuards(AuthenticatedGuard, RbacGuard)
+@RequirePermission('comment:create')
 export class CommentController {
-  constructor(private readonly commentService: CommentService) {}
+  constructor(private readonly comments: CommentService) {}
 
   @Post()
-  @RequirePermission('comment:create')
-  @ApiOperation({ summary: 'Create a comment on a task' })
-  async create(
-    @Req() req: any,
-    @Param('workspaceId') workspaceId: string,
-    @Body() body: { taskId: string; content: string; parentId?: string },
+  @ApiOperation({ summary: 'Comment on a task or reply to a comment' })
+  create(
+    @CurrentTenant() tenant: Tenant,
+    @Body(new ZodPipe(createCommentSchema)) body: CreateCommentInput,
   ) {
-    return this.commentService.create({
-      workspaceId,
-      taskId: body.taskId,
-      authorId: req.session.userId,
-      content: body.content,
-      parentId: body.parentId ?? null,
-    });
+    return this.comments.create(tenant, body);
   }
 
-  @Get('task/:taskId')
-  @RequirePermission('comment:read')
-  @ApiOperation({ summary: 'List comments for a task' })
-  async findByTask(
-    @Param('workspaceId') workspaceId: string,
-    @Param('taskId') taskId: string,
-    @Query('page') page = 1,
-    @Query('limit') limit = 50,
+  @Patch(':commentId')
+  @ApiOperation({ summary: 'Edit your comment' })
+  update(
+    @CurrentTenant() tenant: Tenant,
+    @IdParam('commentId') commentId: string,
+    @Body(new ZodPipe(updateCommentSchema)) body: { content: string },
   ) {
-    return this.commentService.findByTask(workspaceId, taskId, +page, +limit);
+    return this.comments.update(tenant, commentId, body.content);
   }
 
-  @Patch(':id')
-  @RequirePermission('comment:update')
-  @ApiOperation({ summary: 'Update a comment' })
-  async update(
-    @Req() req: any,
-    @Param('workspaceId') workspaceId: string,
-    @Param('id') id: string,
-    @Body() body: { content: string },
-  ) {
-    return this.commentService.update(workspaceId, id, req.session.userId, body.content);
-  }
-
-  @Delete(':id')
-  @HttpCode(HttpStatus.NO_CONTENT)
-  @RequirePermission('comment:delete')
-  @ApiOperation({ summary: 'Soft-delete a comment' })
-  async remove(
-    @Req() req: any,
-    @Param('workspaceId') workspaceId: string,
-    @Param('id') id: string,
-  ) {
-    await this.commentService.softDelete(workspaceId, id, req.session.userId);
+  @Delete(':commentId')
+  @HttpCode(204)
+  @ApiOperation({ summary: 'Delete your comment, or any comment as an admin' })
+  delete(@CurrentTenant() tenant: Tenant, @IdParam('commentId') commentId: string) {
+    return this.comments.delete(tenant, commentId);
   }
 }

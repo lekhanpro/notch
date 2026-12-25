@@ -1,8 +1,5 @@
--- Enable required extensions
-CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
-CREATE EXTENSION IF NOT EXISTS "pgcrypto";
-CREATE EXTENSION IF NOT EXISTS "vector";
-
--- Enable RLS helper: set tenant context per transaction
--- Usage: SET LOCAL app.workspace_id = '<uuid>';
--- RLS policies will reference: current_setting('app.workspace_id')::uuid
+-- Runs once, when the local database volume is created.
+-- The API signs in as notch_app, which row level security applies to. "notch" owns
+-- the schema and is only used for migrations and the seed.
+CREATE ROLE notch_app LOGIN PASSWORD 'notch_app' NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE;
+CREATE DATABASE notch_test;

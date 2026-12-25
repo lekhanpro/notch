@@ -1,28 +1,16 @@
-"use client";
+'use client';
 
-import { useState } from "react";
-import { useParams } from "next/navigation";
-import { motion, AnimatePresence } from "framer-motion";
-import {
-  Plus,
-  Search,
-  Grid3X3,
-  List,
-  MoreHorizontal,
-  Columns3,
-  Users,
-  Clock,
-  FolderKanban,
-  Loader2,
-} from "lucide-react";
-import { useForm } from "react-hook-form";
-import { zodResolver } from "@hookform/resolvers/zod";
-import { z } from "zod";
-import { toast } from "sonner";
-import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
-import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
-import { Badge } from "@/components/ui/badge";
+import { createProjectSchema } from '@notch/shared/validation';
+import type { ProjectDto } from '@notch/shared/types';
+import { Columns3, FolderKanban, MoreHorizontal, Plus, Search, Trash2 } from 'lucide-react';
+import Link from 'next/link';
+import { useRouter } from 'next/navigation';
+import { useState, type FormEvent } from 'react';
+import { toast } from 'sonner';
+import { ConfirmDialog } from '@/components/confirm-dialog';
+import { LoadError, LoadingCards, PageHeader } from '@/components/status';
+import { Button } from '@/components/ui/button';
+import { Card } from '@/components/ui/card';
 import {
   Dialog,
   DialogContent,
@@ -30,443 +18,320 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
-  DialogTrigger,
-} from "@/components/ui/dialog";
+} from '@/components/ui/dialog';
 import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
-  DropdownMenuSeparator,
   DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
-import { formatRelativeTime } from "@/lib/utils";
+} from '@/components/ui/dropdown-menu';
+import { Input } from '@/components/ui/input';
+import { useAction, useProjects, useWorkspace } from '@/hooks/use-workspace';
+import { api } from '@/lib/api';
 
-const createProjectSchema = z.object({
-  name: z.string().min(1, "Name is required").max(100),
-  description: z.string().max(500).optional(),
-});
-
-type CreateProjectData = z.infer<typeof createProjectSchema>;
-
-interface Project {
-  id: string;
-  name: string;
-  slug: string;
-  description: string;
-  color: string;
-  boardCount: number;
-  memberCount: number;
-  taskCount: number;
-  completedTasks: number;
-  updatedAt: string;
-}
-
-const COLORS = [
-  "#6d5ce7",
-  "#00b894",
-  "#e17055",
-  "#fdcb6e",
-  "#0984e3",
-  "#e84393",
-  "#00cec9",
-  "#6c5ce7",
-];
-
-const MOCK_PROJECTS: Project[] = [
-  {
-    id: "p1",
-    name: "Web Platform",
-    slug: "web-platform",
-    description: "Main web application and dashboard for customers",
-    color: "#6d5ce7",
-    boardCount: 3,
-    memberCount: 5,
-    taskCount: 42,
-    completedTasks: 28,
-    updatedAt: new Date(Date.now() - 1000 * 60 * 30).toISOString(),
-  },
-  {
-    id: "p2",
-    name: "Mobile App",
-    slug: "mobile-app",
-    description: "iOS and Android native applications",
-    color: "#00b894",
-    boardCount: 2,
-    memberCount: 4,
-    taskCount: 36,
-    completedTasks: 12,
-    updatedAt: new Date(Date.now() - 1000 * 60 * 60 * 2).toISOString(),
-  },
-  {
-    id: "p3",
-    name: "API Services",
-    slug: "api-services",
-    description: "Backend API microservices and infrastructure",
-    color: "#e17055",
-    boardCount: 2,
-    memberCount: 3,
-    taskCount: 28,
-    completedTasks: 20,
-    updatedAt: new Date(Date.now() - 1000 * 60 * 60 * 6).toISOString(),
-  },
-  {
-    id: "p4",
-    name: "Design System",
-    slug: "design-system",
-    description: "Shared UI components and design tokens",
-    color: "#fdcb6e",
-    boardCount: 1,
-    memberCount: 2,
-    taskCount: 15,
-    completedTasks: 10,
-    updatedAt: new Date(Date.now() - 1000 * 60 * 60 * 24).toISOString(),
-  },
-  {
-    id: "p5",
-    name: "DevOps",
-    slug: "devops",
-    description: "CI/CD, monitoring, and infrastructure automation",
-    color: "#0984e3",
-    boardCount: 1,
-    memberCount: 2,
-    taskCount: 22,
-    completedTasks: 18,
-    updatedAt: new Date(Date.now() - 1000 * 60 * 60 * 48).toISOString(),
-  },
-];
-
-const containerVariants = {
-  initial: { opacity: 0 },
-  animate: { opacity: 1, transition: { staggerChildren: 0.05 } },
-};
-
-const cardVariants = {
-  initial: { opacity: 0, scale: 0.96 },
-  animate: {
-    opacity: 1,
-    scale: 1,
-    transition: { duration: 0.2, ease: [0.22, 1, 0.36, 1] as const },
-  },
-  exit: { opacity: 0, scale: 0.96, transition: { duration: 0.15 } },
+const COLORS = {
+  Purple: '#6d5ce7',
+  Green: '#00b894',
+  Orange: '#e17055',
+  Yellow: '#fdcb6e',
+  Blue: '#0984e3',
+  Pink: '#e84393',
+  Teal: '#00cec9',
 };
 
 export default function ProjectsPage() {
-  const params = useParams();
-  const workspaceSlug = params.workspaceSlug as string;
-  const [projects, setProjects] = useState<Project[]>(MOCK_PROJECTS);
-  const [searchQuery, setSearchQuery] = useState("");
-  const [viewMode, setViewMode] = useState<"grid" | "list">("grid");
-  const [createOpen, setCreateOpen] = useState(false);
-  const [selectedColor, setSelectedColor] = useState(COLORS[0]);
-
-  const {
-    register,
-    handleSubmit,
-    reset,
-    formState: { errors, isSubmitting },
-  } = useForm<CreateProjectData>({
-    resolver: zodResolver(createProjectSchema),
+  const { path, key, can } = useWorkspace();
+  const { data: projects, error, refetch } = useProjects();
+  const [search, setSearch] = useState('');
+  const [creating, setCreating] = useState(false);
+  const [boardFor, setBoardFor] = useState<ProjectDto | null>(null);
+  const [deleting, setDeleting] = useState<ProjectDto | null>(null);
+  const remove = useAction((id: string) => api.delete(`${path}/projects/${id}`), {
+    refresh: [key('projects')],
+    onSuccess: () => toast.success('Project deleted'),
   });
 
-  const filteredProjects = projects.filter((p) =>
-    p.name.toLowerCase().includes(searchQuery.toLowerCase())
-  );
+  if (error) return <LoadError error={error} retry={refetch} />;
+  const shown = projects?.filter((p) => p.name.toLowerCase().includes(search.toLowerCase()));
 
-  async function onCreateProject(data: CreateProjectData) {
-    try {
-      await new Promise((resolve) => setTimeout(resolve, 800));
-      const newProject: Project = {
-        id: `p${Date.now()}`,
-        name: data.name,
-        slug: data.name.toLowerCase().replace(/\s+/g, "-"),
-        description: data.description ?? "",
-        color: selectedColor,
-        boardCount: 0,
-        memberCount: 1,
-        taskCount: 0,
-        completedTasks: 0,
-        updatedAt: new Date().toISOString(),
-      };
-      setProjects((prev) => [newProject, ...prev]);
-      setCreateOpen(false);
-      reset();
-      toast.success(`Project "${data.name}" created`);
-    } catch {
-      toast.error("Failed to create project");
-    }
+  return (
+    <div className="space-y-6 p-4 sm:p-6" data-testid="project-list">
+      <PageHeader title="Projects" text="Every project has its own boards.">
+        {can('project:create') && (
+          <Button onClick={() => setCreating(true)} data-testid="project-create">
+            <Plus className="h-4 w-4" />
+            New project
+          </Button>
+        )}
+      </PageHeader>
+
+      {!!projects?.length && (
+        <div className="relative max-w-sm">
+          <Search className="text-muted-foreground absolute top-1/2 left-2.5 h-4 w-4 -translate-y-1/2" />
+          <Input
+            type="search"
+            placeholder="Search projects…"
+            aria-label="Search projects"
+            className="pl-8"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+          />
+        </div>
+      )}
+
+      {!shown && <LoadingCards />}
+      {shown?.length === 0 && (
+        <div className="flex flex-col items-center rounded-xl border border-dashed py-16 text-center">
+          <FolderKanban className="text-muted-foreground/50 mb-4 h-12 w-12" />
+          <h2 className="text-lg font-semibold">
+            {search ? 'No project matches' : 'No projects yet'}
+          </h2>
+          <p className="text-muted-foreground text-sm">
+            {search ? 'Try another name.' : 'Create one to plan work on a board.'}
+          </p>
+        </div>
+      )}
+
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3">
+        {shown?.map((project) => (
+          <ProjectCard
+            key={project.id}
+            project={project}
+            onNewBoard={() => setBoardFor(project)}
+            onDelete={() => setDeleting(project)}
+          />
+        ))}
+      </div>
+
+      {creating && <ProjectDialog close={() => setCreating(false)} />}
+      {boardFor && <BoardDialog project={boardFor} close={() => setBoardFor(null)} />}
+      {deleting && (
+        <ConfirmDialog
+          title={`Delete "${deleting.name}"?`}
+          text="Its boards and tasks are deleted too."
+          action="Delete project"
+          onConfirm={() => remove.mutate(deleting.id)}
+          close={() => setDeleting(null)}
+        />
+      )}
+    </div>
+  );
+}
+
+function ProjectCard({
+  project,
+  onNewBoard,
+  onDelete,
+}: {
+  project: ProjectDto;
+  onNewBoard: () => void;
+  onDelete: () => void;
+}) {
+  const { slug, can } = useWorkspace();
+  const { taskCount, completedTasks } = project;
+  const progress = taskCount > 0 ? Math.round((completedTasks / taskCount) * 100) : 0;
+
+  return (
+    <Card className="flex flex-col gap-4 p-5">
+      <div className="flex items-start justify-between gap-2">
+        <div className="min-w-0">
+          <h2 className="flex items-center gap-2 font-semibold">
+            <span
+              className="h-3 w-3 shrink-0 rounded-sm"
+              style={{ backgroundColor: project.color }}
+            />
+            <span className="truncate">{project.name}</span>
+          </h2>
+          {project.description && (
+            <p className="text-muted-foreground mt-1 line-clamp-2 text-sm">{project.description}</p>
+          )}
+        </div>
+        {can('project:delete') && (
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button
+                variant="ghost"
+                size="icon"
+                className="h-7 w-7 shrink-0"
+                aria-label={`Options for ${project.name}`}
+              >
+                <MoreHorizontal className="h-4 w-4" />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end">
+              <DropdownMenuItem onSelect={onDelete} className="text-destructive">
+                <Trash2 className="mr-2 h-4 w-4" />
+                Delete
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
+        )}
+      </div>
+
+      <div className="text-muted-foreground text-xs">
+        <div className="mb-1 flex justify-between">
+          <span>
+            {completedTasks} of {taskCount} tasks done
+          </span>
+          <span>{progress}%</span>
+        </div>
+        <div className="bg-muted h-1.5 rounded-full">
+          <div
+            className="h-1.5 rounded-full"
+            style={{ width: `${progress}%`, backgroundColor: project.color }}
+          />
+        </div>
+      </div>
+
+      <div className="mt-auto space-y-1">
+        {project.boards.map((board) => (
+          <Link
+            key={board.id}
+            href={`/${slug}/boards/${board.id}`}
+            className="hover:bg-accent flex items-center gap-2 rounded-md border px-3 py-2 text-sm"
+          >
+            <Columns3 className="text-muted-foreground h-4 w-4 shrink-0" />
+            <span className="truncate">{board.name}</span>
+          </Link>
+        ))}
+        {can('board:create') && (
+          <Button variant="ghost" size="sm" className="w-full justify-start" onClick={onNewBoard}>
+            <Plus className="h-4 w-4" />
+            New board
+          </Button>
+        )}
+      </div>
+    </Card>
+  );
+}
+
+function ProjectDialog({ close }: { close: () => void }) {
+  const { path, key } = useWorkspace();
+  const [color, setColor] = useState(COLORS.Purple);
+  const [invalid, setInvalid] = useState('');
+  const create = useAction((input: unknown) => api.post<ProjectDto>(`${path}/projects`, input), {
+    refresh: [key('projects')],
+    onSuccess: close,
+    onError: (e) => setInvalid(e.message),
+  });
+
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = Object.fromEntries(new FormData(event.currentTarget));
+    const input = createProjectSchema.safeParse({ ...form, color });
+    if (input.success) create.mutate(input.data);
+    else setInvalid(input.error.issues[0]?.message ?? 'Check the form');
   }
 
   return (
-    <div className="space-y-6 p-6" data-testid="project-list">
-      {/* Header */}
-      <div className="flex items-center justify-between">
-        <div>
-          <h1 className="text-2xl font-bold tracking-tight">Projects</h1>
-          <p className="text-muted-foreground">
-            {projects.length} project{projects.length !== 1 ? "s" : ""} in this workspace
-          </p>
-        </div>
-        <Dialog open={createOpen} onOpenChange={setCreateOpen}>
-          <DialogTrigger asChild>
-            <Button data-testid="project-create">
-              <Plus className="mr-2 h-4 w-4" />
-              New Project
-            </Button>
-          </DialogTrigger>
-          <DialogContent>
-            <DialogHeader>
-              <DialogTitle>Create Project</DialogTitle>
-              <DialogDescription>
-                Add a new project to organize your work.
-              </DialogDescription>
-            </DialogHeader>
-            <form onSubmit={handleSubmit(onCreateProject)} className="space-y-4">
-              <div className="space-y-2">
-                <label htmlFor="project-name" className="text-sm font-medium">
-                  Project name
-                </label>
-                <Input
-                  id="project-name"
-                  placeholder="e.g. Marketing Website"
-                  {...register("name")}
+    <Dialog open onOpenChange={close}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>New project</DialogTitle>
+          <DialogDescription>A project groups the boards of one piece of work.</DialogDescription>
+        </DialogHeader>
+        <form onSubmit={submit} className="space-y-4">
+          <div className="space-y-2">
+            <label htmlFor="project-name" className="text-sm font-medium">
+              Name
+            </label>
+            <Input id="project-name" name="name" required maxLength={100} autoFocus />
+          </div>
+          <div className="space-y-2">
+            <label htmlFor="project-description" className="text-sm font-medium">
+              Description
+            </label>
+            <Input id="project-description" name="description" maxLength={500} />
+          </div>
+          <fieldset>
+            <legend className="mb-2 text-sm font-medium">Color</legend>
+            <div className="flex gap-2">
+              {Object.entries(COLORS).map(([name, value]) => (
+                <input
+                  key={value}
+                  type="radio"
+                  name="color"
+                  aria-label={name}
+                  checked={color === value}
+                  onChange={() => setColor(value)}
+                  className="checked:ring-foreground ring-offset-card h-7 w-7 cursor-pointer appearance-none rounded-full ring-offset-2 checked:ring-2"
+                  style={{ backgroundColor: value }}
                 />
-                {errors.name && (
-                  <p className="text-xs text-destructive">{errors.name.message}</p>
-                )}
-              </div>
-              <div className="space-y-2">
-                <label htmlFor="project-desc" className="text-sm font-medium">
-                  Description
-                </label>
-                <Input
-                  id="project-desc"
-                  placeholder="A brief description..."
-                  {...register("description")}
-                />
-              </div>
-              <div className="space-y-2">
-                <label className="text-sm font-medium">Color</label>
-                <div className="flex gap-2">
-                  {COLORS.map((color) => (
-                    <button
-                      key={color}
-                      type="button"
-                      onClick={() => setSelectedColor(color)}
-                      className="h-7 w-7 rounded-full border-2 transition-all"
-                      style={{
-                        backgroundColor: color,
-                        borderColor: selectedColor === color ? "var(--foreground)" : "transparent",
-                        transform: selectedColor === color ? "scale(1.15)" : "scale(1)",
-                      }}
-                      aria-label={`Select color ${color}`}
-                    />
-                  ))}
-                </div>
-              </div>
-              <DialogFooter>
-                <Button type="button" variant="outline" onClick={() => setCreateOpen(false)}>
-                  Cancel
-                </Button>
-                <Button type="submit" disabled={isSubmitting}>
-                  {isSubmitting ? (
-                    <>
-                      <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                      Creating...
-                    </>
-                  ) : (
-                    "Create Project"
-                  )}
-                </Button>
-              </DialogFooter>
-            </form>
-          </DialogContent>
-        </Dialog>
-      </div>
+              ))}
+            </div>
+          </fieldset>
+          <FormFooter error={invalid} pending={create.isPending} close={close} />
+        </form>
+      </DialogContent>
+    </Dialog>
+  );
+}
 
-      {/* Filters */}
-      <div className="flex items-center gap-3">
-        <div className="relative flex-1 max-w-sm">
-          <Search className="absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-          <Input
-            type="search"
-            placeholder="Search projects..."
-            className="pl-8"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-          />
-        </div>
-        <div className="flex items-center rounded-lg border p-0.5">
-          <Button
-            variant={viewMode === "grid" ? "secondary" : "ghost"}
-            size="icon"
-            className="h-7 w-7"
-            onClick={() => setViewMode("grid")}
-            aria-label="Grid view"
-          >
-            <Grid3X3 className="h-3.5 w-3.5" />
-          </Button>
-          <Button
-            variant={viewMode === "list" ? "secondary" : "ghost"}
-            size="icon"
-            className="h-7 w-7"
-            onClick={() => setViewMode("list")}
-            aria-label="List view"
-          >
-            <List className="h-3.5 w-3.5" />
-          </Button>
-        </div>
-      </div>
+function BoardDialog({ project, close }: { project: ProjectDto; close: () => void }) {
+  const router = useRouter();
+  const { path, key, slug } = useWorkspace();
+  const create = useAction(
+    (name: string) => api.post<{ id: string }>(`${path}/boards`, { projectId: project.id, name }),
+    {
+      refresh: [key('projects')],
+      onSuccess: (board) => router.push(`/${slug}/boards/${board.id}`),
+      onError: () => undefined, // shown in the form
+    },
+  );
 
-      {/* Projects */}
-      {filteredProjects.length === 0 ? (
-        <div className="flex flex-col items-center justify-center rounded-xl border border-dashed py-16" data-testid="state-empty">
-          <FolderKanban className="mb-4 h-12 w-12 text-muted-foreground/50" />
-          <h3 className="mb-1 text-lg font-semibold">No projects found</h3>
-          <p className="mb-4 text-sm text-muted-foreground">
-            {searchQuery
-              ? "Try adjusting your search query"
-              : "Create your first project to get started"}
-          </p>
-          {!searchQuery && (
-            <Button onClick={() => setCreateOpen(true)}>
-              <Plus className="mr-2 h-4 w-4" />
-              Create Project
-            </Button>
-          )}
-        </div>
-      ) : viewMode === "grid" ? (
-        <motion.div
-          className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3"
-          variants={containerVariants}
-          initial="initial"
-          animate="animate"
+  return (
+    <Dialog open onOpenChange={close}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>New board in {project.name}</DialogTitle>
+          <DialogDescription>
+            It starts with the columns To Do, In Progress, In Review and Done.
+          </DialogDescription>
+        </DialogHeader>
+        <form
+          onSubmit={(event) => {
+            event.preventDefault();
+            create.mutate(String(new FormData(event.currentTarget).get('name')));
+          }}
+          className="space-y-4"
         >
-          <AnimatePresence mode="popLayout">
-            {filteredProjects.map((project) => {
-              const progress = Math.round(
-                (project.completedTasks / Math.max(project.taskCount, 1)) * 100
-              );
-              return (
-                <motion.div key={project.id} variants={cardVariants} layout>
-                  <Card className="cursor-pointer transition-all duration-150 hover:shadow-md hover:border-primary/30 h-full">
-                    <CardHeader className="pb-3">
-                      <div className="flex items-start justify-between">
-                        <div className="flex items-center gap-2">
-                          <div
-                            className="h-3 w-3 rounded-sm shrink-0"
-                            style={{ backgroundColor: project.color }}
-                          />
-                          <CardTitle className="text-sm">{project.name}</CardTitle>
-                        </div>
-                        <DropdownMenu>
-                          <DropdownMenuTrigger asChild>
-                            <Button variant="ghost" size="icon" className="h-7 w-7 -mr-2 shrink-0">
-                              <MoreHorizontal className="h-4 w-4" />
-                            </Button>
-                          </DropdownMenuTrigger>
-                          <DropdownMenuContent align="end">
-                            <DropdownMenuItem>Edit</DropdownMenuItem>
-                            <DropdownMenuItem>Duplicate</DropdownMenuItem>
-                            <DropdownMenuSeparator />
-                            <DropdownMenuItem className="text-destructive">
-                              Delete
-                            </DropdownMenuItem>
-                          </DropdownMenuContent>
-                        </DropdownMenu>
-                      </div>
-                      <CardDescription className="text-xs line-clamp-2">
-                        {project.description}
-                      </CardDescription>
-                    </CardHeader>
-                    <CardContent className="space-y-3">
-                      <div>
-                        <div className="mb-1 flex items-center justify-between text-xs text-muted-foreground">
-                          <span>
-                            {project.completedTasks}/{project.taskCount} tasks
-                          </span>
-                          <span>{progress}%</span>
-                        </div>
-                        <div className="h-1.5 w-full rounded-full bg-muted">
-                          <div
-                            className="h-1.5 rounded-full transition-all duration-300"
-                            style={{
-                              width: `${progress}%`,
-                              backgroundColor: project.color,
-                            }}
-                          />
-                        </div>
-                      </div>
-                      <div className="flex items-center justify-between text-xs text-muted-foreground">
-                        <div className="flex items-center gap-3">
-                          <span className="flex items-center gap-1">
-                            <Columns3 className="h-3 w-3" />
-                            {project.boardCount}
-                          </span>
-                          <span className="flex items-center gap-1">
-                            <Users className="h-3 w-3" />
-                            {project.memberCount}
-                          </span>
-                        </div>
-                        <span className="flex items-center gap-1">
-                          <Clock className="h-3 w-3" />
-                          {formatRelativeTime(project.updatedAt)}
-                        </span>
-                      </div>
-                    </CardContent>
-                  </Card>
-                </motion.div>
-              );
-            })}
-          </AnimatePresence>
-        </motion.div>
-      ) : (
-        <div className="space-y-2">
-          {filteredProjects.map((project) => {
-            const progress = Math.round(
-              (project.completedTasks / Math.max(project.taskCount, 1)) * 100
-            );
-            return (
-              <div
-                key={project.id}
-                className="flex items-center gap-4 rounded-lg border p-4 transition-colors hover:bg-accent/50 cursor-pointer"
-              >
-                <div
-                  className="h-4 w-4 rounded-sm shrink-0"
-                  style={{ backgroundColor: project.color }}
-                />
-                <div className="min-w-0 flex-1">
-                  <p className="font-medium">{project.name}</p>
-                  <p className="text-sm text-muted-foreground truncate">
-                    {project.description}
-                  </p>
-                </div>
-                <div className="hidden items-center gap-6 text-sm text-muted-foreground md:flex">
-                  <span className="flex items-center gap-1">
-                    <Columns3 className="h-3.5 w-3.5" />
-                    {project.boardCount}
-                  </span>
-                  <span className="flex items-center gap-1">
-                    <Users className="h-3.5 w-3.5" />
-                    {project.memberCount}
-                  </span>
-                  <div className="w-24">
-                    <div className="h-1.5 rounded-full bg-muted">
-                      <div
-                        className="h-1.5 rounded-full"
-                        style={{
-                          width: `${progress}%`,
-                          backgroundColor: project.color,
-                        }}
-                      />
-                    </div>
-                  </div>
-                  <Badge variant="outline">{progress}%</Badge>
-                </div>
-              </div>
-            );
-          })}
-        </div>
+          <div className="space-y-2">
+            <label htmlFor="board-name" className="text-sm font-medium">
+              Name
+            </label>
+            <Input id="board-name" name="name" required maxLength={100} autoFocus />
+          </div>
+          <FormFooter error={create.error?.message} pending={create.isPending} close={close} />
+        </form>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function FormFooter({
+  error,
+  pending,
+  close,
+}: {
+  error?: string;
+  pending: boolean;
+  close: () => void;
+}) {
+  return (
+    <>
+      {error && (
+        <p role="alert" className="text-destructive text-sm">
+          {error}
+        </p>
       )}
-    </div>
+      <DialogFooter>
+        <Button type="button" variant="outline" onClick={close}>
+          Cancel
+        </Button>
+        <Button type="submit" disabled={pending}>
+          Create
+        </Button>
+      </DialogFooter>
+    </>
   );
 }

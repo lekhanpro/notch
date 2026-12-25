@@ -1,105 +1,66 @@
 import {
-  ExceptionFilter,
-  Catch,
   ArgumentsHost,
+  Catch,
+  ExceptionFilter,
   HttpException,
   HttpStatus,
   Logger,
 } from '@nestjs/common';
-import { Request, Response } from 'express';
-import { v4 as uuidv4 } from 'uuid';
+import type { Request, Response } from 'express';
+import { env } from '../env';
 
-interface ErrorResponseBody {
-  code: string;
-  message: string;
-  details?: unknown;
-}
+const CODES: Record<number, string> = {
+  400: 'BAD_REQUEST',
+  401: 'UNAUTHENTICATED',
+  403: 'FORBIDDEN',
+  404: 'NOT_FOUND',
+  409: 'CONFLICT',
+  413: 'PAYLOAD_TOO_LARGE',
+  429: 'RATE_LIMIT_EXCEEDED',
+  503: 'SERVICE_UNAVAILABLE',
+};
 
-/**
- * Global exception filter that normalizes all HTTP errors into a consistent
- * JSON structure with requestId, statusCode, error code, and timestamp.
- */
+/** Turns every error into { success: false, error: { code, message }, requestId }. */
 @Catch()
 export class HttpExceptionFilter implements ExceptionFilter {
   private readonly logger = new Logger(HttpExceptionFilter.name);
 
   catch(exception: unknown, host: ArgumentsHost): void {
-    const ctx = host.switchToHttp();
-    const response = ctx.getResponse<Response>();
-    const request = ctx.getRequest<Request>();
+    if (host.getType() !== 'http') {
+      this.logger.error(exception);
+      return;
+    }
+    const response = host.switchToHttp().getResponse<Response>();
+    const request = host.switchToHttp().getRequest<Request>();
 
-    const requestId = (request.headers['x-request-id'] as string) || uuidv4();
-
-    let status = HttpStatus.INTERNAL_SERVER_ERROR;
-    let errorBody: ErrorResponseBody = {
-      code: 'INTERNAL_ERROR',
-      message: 'An unexpected error occurred',
-    };
+    let status: number = HttpStatus.INTERNAL_SERVER_ERROR;
+    let error = { code: 'INTERNAL_ERROR', message: 'An unexpected error occurred' };
 
     if (exception instanceof HttpException) {
       status = exception.getStatus();
-      const exceptionResponse = exception.getResponse();
-
-      if (typeof exceptionResponse === 'string') {
-        errorBody = {
-          code: this.statusToCode(status),
-          message: exceptionResponse,
-        };
-      } else if (typeof exceptionResponse === 'object' && exceptionResponse !== null) {
-        const resp = exceptionResponse as Record<string, unknown>;
-        errorBody = {
-          code: (resp['code'] as string) || this.statusToCode(status),
-          message:
-            (resp['message'] as string) ||
-            (Array.isArray(resp['message']) ? (resp['message'] as string[]).join(', ') : '') ||
-            exception.message,
-          details: resp['details'] || resp['errors'] || undefined,
-        };
-
-        // Handle class-validator errors
-        if (Array.isArray(resp['message'])) {
-          errorBody.code = 'VALIDATION_ERROR';
-          errorBody.message = 'Validation failed';
-          errorBody.details = resp['message'];
-        }
-      }
-    } else if (exception instanceof Error) {
-      this.logger.error(
-        `Unhandled exception: ${exception.message}`,
-        exception.stack,
-      );
-      errorBody = {
-        code: 'INTERNAL_ERROR',
-        message:
-          process.env['NODE_ENV'] === 'production'
-            ? 'An unexpected error occurred'
-            : exception.message,
+      const body = exception.getResponse();
+      const detail = typeof body === 'object' ? (body as Record<string, unknown>) : {};
+      error = {
+        code: typeof detail['code'] === 'string' ? detail['code'] : (CODES[status] ?? 'ERROR'),
+        message: exception.message,
       };
+    } else if (isClientError(exception)) {
+      // Raised by Express itself, e.g. for malformed or oversized JSON.
+      status = exception.status;
+      error = { code: CODES[status] ?? 'BAD_REQUEST', message: exception.message };
+    } else {
+      this.logger.error(exception instanceof Error ? exception.stack : exception);
+      if (!env.isProduction && exception instanceof Error) error.message = exception.message;
     }
 
-    response.status(status).json({
-      success: false,
-      error: errorBody,
-      requestId,
-      statusCode: status,
-      timestamp: new Date().toISOString(),
-      path: request.url,
-    });
+    if (response.headersSent) return;
+    response
+      .status(status)
+      .json({ success: false, error, statusCode: status, requestId: request.id });
   }
+}
 
-  private statusToCode(status: number): string {
-    const codeMap: Record<number, string> = {
-      400: 'BAD_REQUEST',
-      401: 'UNAUTHENTICATED',
-      403: 'FORBIDDEN',
-      404: 'NOT_FOUND',
-      409: 'CONFLICT',
-      422: 'VALIDATION_ERROR',
-      429: 'RATE_LIMIT_EXCEEDED',
-      500: 'INTERNAL_ERROR',
-      502: 'BAD_GATEWAY',
-      503: 'SERVICE_UNAVAILABLE',
-    };
-    return codeMap[status] || 'UNKNOWN_ERROR';
-  }
+function isClientError(error: unknown): error is Error & { status: number } {
+  if (!(error instanceof Error) || !('status' in error)) return false;
+  return typeof error.status === 'number' && error.status >= 400 && error.status < 500;
 }

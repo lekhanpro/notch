@@ -4,6 +4,9 @@
 
 Accepted
 
+> **What was built.** This record predates the code, and its samples are design sketches. Implemented with an `Origin` check instead of CSRF tokens, `SameSite=Lax`, and a session version per user for revocation.
+> See [architecture.md](../architecture.md) for the current state.
+
 ## Context
 
 Notch requires a secure authentication system that supports:

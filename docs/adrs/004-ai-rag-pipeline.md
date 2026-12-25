@@ -4,6 +4,9 @@
 
 Accepted
 
+> **What was built.** This record predates the code, and its samples are design sketches. Hybrid search with rank fusion is implemented. The job queue and per-project filtering are not.
+> See [architecture.md](../architecture.md) for the current state.
+
 ## Context
 
 Notch aims to provide intelligent search and suggestion features powered by AI:
