@@ -1,371 +1,154 @@
 import {
-  Injectable,
-  ConflictException,
-  UnauthorizedException,
-  NotFoundException,
   BadRequestException,
-  Logger,
+  ConflictException,
+  Injectable,
+  UnauthorizedException,
 } from '@nestjs/common';
-import { PrismaService } from '../../common/prisma/prisma.service';
-import * as bcrypt from 'bcryptjs';
-import { v4 as uuidv4 } from 'uuid';
-
-interface RegisterInput {
-  name: string;
-  email: string;
-  password: string;
-}
-
-interface LoginInput {
-  email: string;
-  password: string;
-}
-
-interface OAuthProfile {
-  provider: 'google' | 'github';
-  providerAccountId: string;
-  email: string;
-  name: string;
-  avatarUrl: string | null;
-}
-
-interface UserSession {
-  id: string;
-  email: string;
-  name: string;
-  avatarUrl: string | null;
-}
+import { compare, hash } from 'bcryptjs';
+import { createHash, randomBytes } from 'node:crypto';
+import type { LoginInput, RegisterInput } from '@notch/shared/validation';
+import { env } from '../../common/env';
+import { isUniqueViolation, PrismaService, type Tx } from '../../common/prisma/prisma.service';
+import { MailService } from '../mail/mail.service';
+import { RealtimeGateway } from '../realtime/realtime.gateway';
+import type { OAuthProfile } from './oauth';
 
 const BCRYPT_ROUNDS = 12;
+const MAGIC_LINK_MINUTES = 15;
+
+export interface SessionUser {
+  id: string;
+  sessionVersion: number;
+}
 
 @Injectable()
 export class AuthService {
-  private readonly logger = new Logger(AuthService.name);
+  // Compared against when the account does not exist, so both cases take as long.
+  private readonly dummyHash = hash(randomBytes(16).toString('hex'), BCRYPT_ROUNDS);
 
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly mail: MailService,
+    private readonly realtime: RealtimeGateway,
+  ) {}
 
-  /**
-   * Register a new user with email and password.
-   * Throws ConflictException if email already exists.
-   */
-  async register(input: RegisterInput): Promise<UserSession> {
-    const existing = await this.prisma.user.findUnique({
-      where: { email: input.email.toLowerCase() },
-    });
-
-    if (existing) {
+  async register({ name, email, password }: RegisterInput): Promise<SessionUser> {
+    const passwordHash = await hash(password, BCRYPT_ROUNDS);
+    try {
+      return await this.prisma.user.create({ data: { name, email, passwordHash } });
+    } catch (error) {
+      if (!isUniqueViolation(error)) throw error;
       throw new ConflictException({
         code: 'EMAIL_ALREADY_EXISTS',
         message: 'An account with this email already exists',
       });
     }
-
-    const passwordHash = await bcrypt.hash(input.password, BCRYPT_ROUNDS);
-
-    const user = await this.prisma.user.create({
-      data: {
-        id: uuidv4(),
-        email: input.email.toLowerCase(),
-        name: input.name,
-        passwordHash,
-        emailVerified: false,
-      },
-      select: {
-        id: true,
-        email: true,
-        name: true,
-        avatarUrl: true,
-      },
-    });
-
-    this.logger.log(`User registered: ${user.email}`);
-    return user;
   }
 
-  /**
-   * Authenticate a user with email and password.
-   * Returns user session data on success.
-   */
-  async login(input: LoginInput): Promise<UserSession> {
-    const user = await this.prisma.user.findUnique({
-      where: { email: input.email.toLowerCase() },
-      select: {
-        id: true,
-        email: true,
-        name: true,
-        avatarUrl: true,
-        passwordHash: true,
-      },
-    });
-
-    if (!user || !user.passwordHash) {
+  async login({ email, password }: LoginInput): Promise<SessionUser> {
+    const user = await this.prisma.user.findUnique({ where: { email } });
+    const valid = await compare(password, user?.passwordHash ?? (await this.dummyHash));
+    if (!user?.passwordHash || !valid) {
       throw new UnauthorizedException({
         code: 'INVALID_CREDENTIALS',
         message: 'Invalid email or password',
       });
     }
-
-    const passwordValid = await bcrypt.compare(input.password, user.passwordHash);
-    if (!passwordValid) {
-      throw new UnauthorizedException({
-        code: 'INVALID_CREDENTIALS',
-        message: 'Invalid email or password',
-      });
-    }
-
-    // Update last login timestamp
-    await this.prisma.user.update({
-      where: { id: user.id },
-      data: { lastLoginAt: new Date() },
-    });
-
-    this.logger.log(`User logged in: ${user.email}`);
-    return {
-      id: user.id,
-      email: user.email,
-      name: user.name,
-      avatarUrl: user.avatarUrl,
-    };
+    return this.prisma.user.update({ where: { id: user.id }, data: { lastLoginAt: new Date() } });
   }
 
-  /**
-   * Handle OAuth login/registration.
-   * Creates user if not exists, links OAuth account, returns session data.
-   */
-  async handleOAuthLogin(profile: OAuthProfile): Promise<UserSession> {
-    // Check if OAuth account already linked
-    const existingOAuth = await this.prisma.oAuthAccount.findUnique({
-      where: {
-        provider_providerAccountId: {
-          provider: profile.provider,
-          providerAccountId: profile.providerAccountId,
-        },
-      },
-      include: { user: true },
+  /** Signs in with a provider profile, whose address the provider has verified. */
+  async loginWithOAuth(profile: OAuthProfile): Promise<SessionUser> {
+    const { provider, providerAccountId } = profile;
+    const linked = await this.prisma.oAuthAccount.findUnique({
+      where: { provider_providerAccountId: { provider, providerAccountId } },
     });
-
-    if (existingOAuth) {
-      await this.prisma.user.update({
-        where: { id: existingOAuth.userId },
+    if (linked) {
+      return this.prisma.user.update({
+        where: { id: linked.userId },
         data: { lastLoginAt: new Date() },
       });
-
-      return {
-        id: existingOAuth.user.id,
-        email: existingOAuth.user.email,
-        name: existingOAuth.user.name,
-        avatarUrl: existingOAuth.user.avatarUrl,
-      };
     }
-
-    // Check if user with this email exists
-    let user = await this.prisma.user.findUnique({
-      where: { email: profile.email.toLowerCase() },
-    });
-
-    if (user) {
-      // Link OAuth account to existing user
-      await this.prisma.oAuthAccount.create({
-        data: {
-          id: uuidv4(),
-          userId: user.id,
-          provider: profile.provider,
-          providerAccountId: profile.providerAccountId,
-        },
-      });
-
-      await this.prisma.user.update({
-        where: { id: user.id },
-        data: {
-          lastLoginAt: new Date(),
-          emailVerified: true,
-          avatarUrl: user.avatarUrl || profile.avatarUrl,
-        },
-      });
-    } else {
-      // Create new user with linked OAuth
-      user = await this.prisma.user.create({
-        data: {
-          id: uuidv4(),
-          email: profile.email.toLowerCase(),
-          name: profile.name,
-          avatarUrl: profile.avatarUrl,
-          emailVerified: true,
-          lastLoginAt: new Date(),
-          oauthAccounts: {
-            create: {
-              id: uuidv4(),
-              provider: profile.provider,
-              providerAccountId: profile.providerAccountId,
-            },
-          },
-        },
-      });
-
-      this.logger.log(`New user created via ${profile.provider}: ${user.email}`);
-    }
-
-    return {
-      id: user.id,
-      email: user.email,
-      name: user.name,
-      avatarUrl: user.avatarUrl,
-    };
+    return this.loginWithVerifiedEmail(profile.email, profile, (tx, userId) =>
+      tx.oAuthAccount.create({ data: { userId, provider, providerAccountId } }),
+    );
   }
 
-  /**
-   * Generate a magic link token for passwordless login.
-   */
-  async createMagicLink(email: string): Promise<{ token: string; expiresAt: Date }> {
-    const user = await this.prisma.user.findUnique({
-      where: { email: email.toLowerCase() },
-    });
-
-    if (!user) {
-      // Don't reveal whether email exists - return success silently
-      this.logger.debug(`Magic link requested for non-existent email: ${email}`);
-      // Return a dummy token that will never validate
-      return {
-        token: uuidv4(),
-        expiresAt: new Date(Date.now() + 15 * 60 * 1000),
-      };
-    }
-
-    const token = uuidv4();
-    const expiresAt = new Date(Date.now() + 15 * 60 * 1000); // 15 minutes
-
+  /** Mails a sign-in link. Says nothing about whether the account exists. */
+  async sendMagicLink(email: string): Promise<void> {
+    const token = randomBytes(32).toString('base64url');
     await this.prisma.magicLinkToken.create({
       data: {
-        id: uuidv4(),
-        email: email.toLowerCase(),
-        token,
-        expiresAt,
+        email,
+        tokenHash: sha256(token),
+        expiresAt: new Date(Date.now() + MAGIC_LINK_MINUTES * 60_000),
       },
     });
-
-    this.logger.log(`Magic link created for: ${email}`);
-
-    // In production, send email here via an email service
-    return { token, expiresAt };
+    // The token sits in the fragment, which browsers never send to a server or as referrer.
+    void this.mail.send(
+      email,
+      'Your Notch sign-in link',
+      `Sign in to Notch:\n\n${env.appUrl}/magic-link#${token}\n\n` +
+        `The link works once and expires in ${MAGIC_LINK_MINUTES} minutes. ` +
+        'If you did not ask for it, ignore this message.',
+    );
   }
 
-  /**
-   * Verify a magic link token and return the user session.
-   */
-  async verifyMagicLink(token: string): Promise<UserSession> {
-    const magicLink = await this.prisma.magicLinkToken.findUnique({
-      where: { token },
+  async loginWithMagicLink(token: string): Promise<SessionUser> {
+    const now = new Date();
+    const tokenHash = sha256(token);
+    // One statement, so a token cannot be used twice in parallel.
+    const { count } = await this.prisma.magicLinkToken.updateMany({
+      where: { tokenHash, usedAt: null, expiresAt: { gt: now } },
+      data: { usedAt: now },
     });
-
-    if (!magicLink || magicLink.usedAt || magicLink.expiresAt < new Date()) {
+    if (count === 0) {
       throw new BadRequestException({
         code: 'INVALID_MAGIC_LINK',
-        message: 'This magic link is invalid or has expired',
+        message: 'This link is invalid or has expired',
       });
     }
+    const { email } = await this.prisma.magicLinkToken.findUniqueOrThrow({ where: { tokenHash } });
+    return this.loginWithVerifiedEmail(email, { name: email.split('@')[0]!, avatarUrl: null });
+  }
 
-    // Mark as used
-    await this.prisma.magicLinkToken.update({
-      where: { id: magicLink.id },
-      data: { usedAt: new Date() },
+  profile(userId: string) {
+    return this.prisma.user.findUniqueOrThrow({
+      where: { id: userId },
+      select: { id: true, name: true, email: true, avatarUrl: true, emailVerified: true },
     });
-
-    // Get or create user
-    let user = await this.prisma.user.findUnique({
-      where: { email: magicLink.email },
-    });
-
-    if (!user) {
-      user = await this.prisma.user.create({
-        data: {
-          id: uuidv4(),
-          email: magicLink.email,
-          name: magicLink.email.split('@')[0] || 'User',
-          emailVerified: true,
-          lastLoginAt: new Date(),
-        },
-      });
-    } else {
-      await this.prisma.user.update({
-        where: { id: user.id },
-        data: { lastLoginAt: new Date(), emailVerified: true },
-      });
-    }
-
-    return {
-      id: user.id,
-      email: user.email,
-      name: user.name,
-      avatarUrl: user.avatarUrl,
-    };
   }
 
   /**
-   * Get user by ID for session restoration.
+   * Signs in someone who has proved that the address is theirs, creating the
+   * account if needed. An unverified account may have been registered by somebody
+   * else, so its password and its sessions stop working at this point.
    */
-  async getUserById(userId: string): Promise<UserSession | null> {
-    const user = await this.prisma.user.findUnique({
-      where: { id: userId },
-      select: {
-        id: true,
-        email: true,
-        name: true,
-        avatarUrl: true,
-      },
+  private async loginWithVerifiedEmail(
+    address: string,
+    profile: { name: string; avatarUrl: string | null },
+    link?: (tx: Tx, userId: string) => Promise<unknown>,
+  ): Promise<SessionUser> {
+    const email = address.toLowerCase();
+    const lastLoginAt = new Date();
+    const { user, takenOver } = await this.prisma.$transaction(async (tx) => {
+      await tx.user.createMany({
+        data: [{ email, name: profile.name, avatarUrl: profile.avatarUrl, emailVerified: true }],
+        skipDuplicates: true,
+      });
+      const { count } = await tx.user.updateMany({
+        where: { email, emailVerified: false },
+        data: { emailVerified: true, passwordHash: null, sessionVersion: { increment: 1 } },
+      });
+      const user = await tx.user.update({ where: { email }, data: { lastLoginAt } });
+      await link?.(tx, user.id);
+      return { user, takenOver: count > 0 };
     });
-
+    if (takenOver) this.realtime.endAllSessions(user.id);
     return user;
   }
+}
 
-  /**
-   * Get user with their workspace memberships.
-   */
-  async getUserWithWorkspaces(userId: string): Promise<UserSession & { workspaces: Array<{ id: string; name: string; slug: string; role: string }> }> {
-    const user = await this.prisma.user.findUnique({
-      where: { id: userId },
-      select: {
-        id: true,
-        email: true,
-        name: true,
-        avatarUrl: true,
-        workspaceMembers: {
-          select: {
-            role: true,
-            workspace: {
-              select: {
-                id: true,
-                name: true,
-                slug: true,
-              },
-            },
-          },
-          where: {
-            workspace: {
-              deletedAt: null,
-            },
-          },
-        },
-      },
-    });
-
-    if (!user) {
-      throw new NotFoundException({
-        code: 'USER_NOT_FOUND',
-        message: 'User not found',
-      });
-    }
-
-    return {
-      id: user.id,
-      email: user.email,
-      name: user.name,
-      avatarUrl: user.avatarUrl,
-      workspaces: user.workspaceMembers.map((m) => ({
-        id: m.workspace.id,
-        name: m.workspace.name,
-        slug: m.workspace.slug,
-        role: m.role,
-      })),
-    };
-  }
+function sha256(value: string): string {
+  return createHash('sha256').update(value).digest('hex');
 }

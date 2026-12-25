@@ -1,36 +1,38 @@
-// ── Notch API Prisma Schema ──
-// Multi-tenant task management SaaS
+// ── Notch API Prisma schema ──
+// Every table with a workspace_id is protected by row level security. The
+// policies live in prisma/migrations and are applied by `prisma migrate deploy`.
 
 generator client {
-  provider        = "prisma-client-js"
-  previewFeatures = ["postgresqlExtensions"]
+  provider     = "prisma-client"
+  output       = "../src/generated/prisma"
+  moduleFormat = "cjs"
 }
 
 datasource db {
-  provider   = "postgresql"
-  url        = env("DATABASE_URL")
-  extensions = [pgVector(map: "vector"), pgTrgm(map: "pg_trgm")]
+  provider = "postgresql"
 }
 
 // ── User & Auth ──
 
 model User {
-  id            String    @id @default(uuid()) @db.Uuid
-  email         String    @unique
-  name          String
-  avatarUrl     String?   @map("avatar_url")
-  passwordHash  String?   @map("password_hash")
-  emailVerified Boolean   @default(false) @map("email_verified")
-  lastLoginAt   DateTime? @map("last_login_at")
-  createdAt     DateTime  @default(now()) @map("created_at")
-  updatedAt     DateTime  @updatedAt @map("updated_at")
+  id             String    @id @default(uuid()) @db.Uuid
+  email          String    @unique
+  name           String
+  avatarUrl      String?   @map("avatar_url")
+  passwordHash   String?   @map("password_hash")
+  emailVerified  Boolean   @default(false) @map("email_verified")
+  /// Bumped to invalidate every existing session of this user.
+  sessionVersion Int       @default(0) @map("session_version")
+  lastLoginAt    DateTime? @map("last_login_at")
+  createdAt      DateTime  @default(now()) @map("created_at")
+  updatedAt      DateTime  @updatedAt @map("updated_at")
 
   oauthAccounts    OAuthAccount[]
   workspaceMembers WorkspaceMember[]
   projectMembers   ProjectMember[]
-  tasksAssigned    Task[]           @relation("TaskAssignee")
-  tasksReported    Task[]           @relation("TaskReporter")
-  subtasks         Subtask[]        @relation("SubtaskAssignee")
+  tasksAssigned    Task[]            @relation("TaskAssignee")
+  tasksReported    Task[]            @relation("TaskReporter")
+  subtasks         Subtask[]         @relation("SubtaskAssignee")
   comments         Comment[]
   notifications    Notification[]
   auditLogs        AuditLog[]
@@ -53,12 +55,13 @@ model OAuthAccount {
 }
 
 model MagicLinkToken {
-  id        String   @id @default(uuid()) @db.Uuid
+  id        String    @id @default(uuid()) @db.Uuid
   email     String
-  token     String   @unique
-  expiresAt DateTime @map("expires_at")
+  /// SHA-256 of the emailed token. The token itself is never stored.
+  tokenHash String    @unique @map("token_hash")
+  expiresAt DateTime  @map("expires_at")
   usedAt    DateTime? @map("used_at")
-  createdAt DateTime @default(now()) @map("created_at")
+  createdAt DateTime  @default(now()) @map("created_at")
 
   @@map("magic_link_tokens")
 }
@@ -66,16 +69,14 @@ model MagicLinkToken {
 // ── Workspace (Tenant) ──
 
 model Workspace {
-  id                    String    @id @default(uuid()) @db.Uuid
-  name                  String
-  slug                  String    @unique
-  logoUrl               String?   @map("logo_url")
-  plan                  String    @default("free")
-  stripeCustomerId      String?   @unique @map("stripe_customer_id")
-  stripeSubscriptionId  String?   @unique @map("stripe_subscription_id")
-  deletedAt             DateTime? @map("deleted_at")
-  createdAt             DateTime  @default(now()) @map("created_at")
-  updatedAt             DateTime  @updatedAt @map("updated_at")
+  id        String    @id @default(uuid()) @db.Uuid
+  name      String
+  slug      String    @unique
+  logoUrl   String?   @map("logo_url")
+  plan      String    @default("free")
+  deletedAt DateTime? @map("deleted_at")
+  createdAt DateTime  @default(now()) @map("created_at")
+  updatedAt DateTime  @updatedAt @map("updated_at")
 
   members         WorkspaceMember[]
   invites         WorkspaceInvite[]
@@ -147,19 +148,21 @@ model Project {
   tasks     Task[]
   members   ProjectMember[]
 
+  @@unique([workspaceId, id])
   @@index([workspaceId])
   @@map("projects")
 }
 
 model ProjectMember {
-  id        String   @id @default(uuid()) @db.Uuid
-  projectId String   @map("project_id") @db.Uuid
-  userId    String   @map("user_id") @db.Uuid
-  role      String   @default("member")
-  createdAt DateTime @default(now()) @map("created_at")
-  updatedAt DateTime @updatedAt @map("updated_at")
+  id          String   @id @default(uuid()) @db.Uuid
+  workspaceId String   @map("workspace_id") @db.Uuid
+  projectId   String   @map("project_id") @db.Uuid
+  userId      String   @map("user_id") @db.Uuid
+  role        String   @default("member")
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @updatedAt @map("updated_at")
 
-  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  project Project @relation(fields: [workspaceId, projectId], references: [workspaceId, id], onDelete: Cascade)
   user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@unique([projectId, userId])
@@ -179,9 +182,11 @@ model Board {
   updatedAt   DateTime  @updatedAt @map("updated_at")
 
   workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
-  project   Project   @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  project   Project   @relation(fields: [workspaceId, projectId], references: [workspaceId, id], onDelete: Cascade)
   columns   Column[]
+  tasks     Task[]
 
+  @@unique([workspaceId, id])
   @@index([workspaceId])
   @@index([projectId])
   @@map("boards")
@@ -195,13 +200,16 @@ model Column {
   position    Int      @default(0)
   color       String?
   wipLimit    Int?     @map("wip_limit")
+  /// Status a task takes when it enters this column. Null leaves it unchanged.
+  taskStatus  String?  @map("task_status")
   createdAt   DateTime @default(now()) @map("created_at")
   updatedAt   DateTime @updatedAt @map("updated_at")
 
   workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
-  board     Board     @relation(fields: [boardId], references: [id], onDelete: Cascade)
+  board     Board     @relation(fields: [workspaceId, boardId], references: [workspaceId, id], onDelete: Cascade)
   tasks     Task[]
 
+  @@unique([workspaceId, id])
   @@index([boardId, position])
   @@index([workspaceId])
   @@map("columns")
@@ -225,13 +233,16 @@ model Task {
   dueDate        DateTime? @map("due_date")
   startDate      DateTime? @map("start_date")
   estimatedHours Float?    @map("estimated_hours")
+  /// Set while the status is done.
+  completedAt    DateTime? @map("completed_at")
   deletedAt      DateTime? @map("deleted_at")
   createdAt      DateTime  @default(now()) @map("created_at")
   updatedAt      DateTime  @updatedAt @map("updated_at")
 
   workspace  Workspace       @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
-  column     Column          @relation(fields: [columnId], references: [id], onDelete: Cascade)
-  project    Project         @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  column     Column          @relation(fields: [workspaceId, columnId], references: [workspaceId, id], onDelete: Cascade)
+  project    Project         @relation(fields: [workspaceId, projectId], references: [workspaceId, id], onDelete: Cascade)
+  board      Board           @relation(fields: [workspaceId, boardId], references: [workspaceId, id], onDelete: Cascade)
   assignee   User?           @relation("TaskAssignee", fields: [assigneeId], references: [id], onDelete: SetNull)
   reporter   User            @relation("TaskReporter", fields: [reporterId], references: [id])
   subtasks   Subtask[]
@@ -239,6 +250,7 @@ model Task {
   comments   Comment[]
   labels     TaskLabel[]
 
+  @@unique([workspaceId, id])
   @@index([workspaceId])
   @@index([columnId, position])
   @@index([boardId])
@@ -259,7 +271,7 @@ model Subtask {
   updatedAt   DateTime @updatedAt @map("updated_at")
 
   workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
-  task      Task      @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  task      Task      @relation(fields: [workspaceId, taskId], references: [workspaceId, id], onDelete: Cascade)
   assignee  User?     @relation("SubtaskAssignee", fields: [assigneeId], references: [id], onDelete: SetNull)
 
   @@index([taskId, position])
@@ -278,7 +290,7 @@ model ChecklistItem {
   updatedAt   DateTime @updatedAt @map("updated_at")
 
   workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
-  task      Task      @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  task      Task      @relation(fields: [workspaceId, taskId], references: [workspaceId, id], onDelete: Cascade)
 
   @@index([taskId, position])
   @@index([workspaceId])
@@ -299,15 +311,17 @@ model Label {
   tasks     TaskLabel[]
 
   @@unique([workspaceId, name])
+  @@unique([workspaceId, id])
   @@map("labels")
 }
 
 model TaskLabel {
-  taskId  String @map("task_id") @db.Uuid
-  labelId String @map("label_id") @db.Uuid
+  workspaceId String @map("workspace_id") @db.Uuid
+  taskId      String @map("task_id") @db.Uuid
+  labelId     String @map("label_id") @db.Uuid
 
-  task  Task  @relation(fields: [taskId], references: [id], onDelete: Cascade)
-  label Label @relation(fields: [labelId], references: [id], onDelete: Cascade)
+  task  Task  @relation(fields: [workspaceId, taskId], references: [workspaceId, id], onDelete: Cascade)
+  label Label @relation(fields: [workspaceId, labelId], references: [workspaceId, id], onDelete: Cascade)
 
   @@id([taskId, labelId])
   @@map("task_labels")
@@ -328,11 +342,12 @@ model Comment {
   updatedAt   DateTime  @updatedAt @map("updated_at")
 
   workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
-  task      Task      @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  task      Task      @relation(fields: [workspaceId, taskId], references: [workspaceId, id], onDelete: Cascade)
   author    User      @relation(fields: [authorId], references: [id], onDelete: Cascade)
-  parent    Comment?  @relation("CommentReplies", fields: [parentId], references: [id], onDelete: Cascade)
+  parent    Comment?  @relation("CommentReplies", fields: [workspaceId, parentId], references: [workspaceId, id], onDelete: NoAction)
   replies   Comment[] @relation("CommentReplies")
 
+  @@unique([workspaceId, id])
   @@index([taskId])
   @@index([workspaceId])
   @@map("comments")
@@ -409,6 +424,8 @@ model BillingCustomer {
   status               String    @default("active")
   trialEndsAt          DateTime? @map("trial_ends_at")
   currentPeriodEnd     DateTime? @map("current_period_end")
+  /// `created` of the newest Stripe event applied, so late events are ignored.
+  lastEventAt          DateTime? @map("last_event_at")
   createdAt            DateTime  @default(now()) @map("created_at")
   updatedAt            DateTime  @updatedAt @map("updated_at")
 
@@ -429,19 +446,18 @@ model ProcessedWebhookEvent {
 // ── AI / RAG ──
 
 model DocumentChunk {
-  id          String   @id @default(uuid()) @db.Uuid
-  workspaceId String   @map("workspace_id") @db.Uuid
-  entityType  String   @map("entity_type")
-  entityId    String   @map("entity_id") @db.Uuid
+  id          String                       @id @default(uuid()) @db.Uuid
+  workspaceId String                       @map("workspace_id") @db.Uuid
+  entityType  String                       @map("entity_type")
+  entityId    String                       @map("entity_id") @db.Uuid
   content     String
   embedding   Unsupported("vector(1536)")?
-  metadata    Json     @default("{}")
-  createdAt   DateTime @default(now()) @map("created_at")
-  updatedAt   DateTime @updatedAt @map("updated_at")
+  metadata    Json                         @default("{}")
+  createdAt   DateTime                     @default(now()) @map("created_at")
+  updatedAt   DateTime                     @updatedAt @map("updated_at")
 
   workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
 
-  @@index([workspaceId, entityType])
-  @@index([entityType, entityId])
+  @@unique([workspaceId, entityType, entityId])
   @@map("document_chunks")
 }

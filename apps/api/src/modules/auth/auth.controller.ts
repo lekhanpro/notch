@@ -1,247 +1,193 @@
 import {
-  Controller,
-  Post,
-  Get,
   Body,
+  Controller,
+  Get,
+  HttpCode,
+  Logger,
+  NotFoundException,
+  Param,
+  ParseEnumPipe,
+  Post,
+  Query,
   Req,
   Res,
+  ServiceUnavailableException,
   UseGuards,
-  HttpCode,
-  HttpStatus,
 } from '@nestjs/common';
-import { ApiTags, ApiOperation, ApiResponse, ApiBody } from '@nestjs/swagger';
-import { Request, Response } from 'express';
-import { AuthService } from './auth.service';
-import { AuthenticatedGuard } from '../../common/guards/authenticated.guard';
-import { GoogleStrategy } from './strategies/google.strategy';
-import { GithubStrategy } from './strategies/github.strategy';
+import { ApiOperation, ApiTags } from '@nestjs/swagger';
+import { Throttle } from '@nestjs/throttler';
+import {
+  loginSchema,
+  magicLinkSchema,
+  registerSchema,
+  verifyMagicLinkSchema,
+  type LoginInput,
+  type RegisterInput,
+} from '@notch/shared/validation';
+import type { Request, Response } from 'express';
+import { randomBytes } from 'node:crypto';
+import { CurrentUserId, Public } from '../../common/access/access.decorators';
+import { env } from '../../common/env';
+import { SESSION_COOKIE, sessionCookieScope } from '../../common/session';
+import { ZodPipe } from '../../common/zod.pipe';
+import { MailService } from '../mail/mail.service';
+import { RealtimeGateway } from '../realtime/realtime.gateway';
+import { WorkspaceService } from '../workspace/workspace.service';
+import { AuthThrottlerGuard } from './auth-throttler.guard';
+import { AuthService, type SessionUser } from './auth.service';
+import { authorizationUrl, fetchProfile, isConfigured, type Provider } from './oauth';
 
-class RegisterDto {
-  name!: string;
-  email!: string;
-  password!: string;
-}
-
-class LoginDto {
-  email!: string;
-  password!: string;
-}
-
-class MagicLinkDto {
-  email!: string;
-}
-
-class VerifyMagicLinkDto {
-  token!: string;
-}
+const providerPipe = new ParseEnumPipe(
+  { google: 'google', github: 'github' },
+  { exceptionFactory: () => new NotFoundException() },
+);
+const AuthLimit = () => Throttle({ default: { limit: env.authRateLimit, ttl: 60_000 } });
 
 @ApiTags('auth')
 @Controller('auth')
+@UseGuards(AuthThrottlerGuard)
 export class AuthController {
+  private readonly logger = new Logger(AuthController.name);
+
   constructor(
-    private readonly authService: AuthService,
-    private readonly googleStrategy: GoogleStrategy,
-    private readonly githubStrategy: GithubStrategy,
+    private readonly auth: AuthService,
+    private readonly workspaces: WorkspaceService,
+    private readonly mail: MailService,
+    private readonly realtime: RealtimeGateway,
   ) {}
 
-  @Post('register')
-  @HttpCode(HttpStatus.CREATED)
-  @ApiOperation({ summary: 'Register a new user account' })
-  @ApiBody({ type: RegisterDto })
-  @ApiResponse({ status: 201, description: 'User registered successfully' })
-  @ApiResponse({ status: 409, description: 'Email already exists' })
-  async register(
-    @Body() body: RegisterDto,
-    @Req() req: Request,
-  ): Promise<{ success: true; data: { id: string; email: string; name: string } }> {
-    const user = await this.authService.register({
-      name: body.name,
-      email: body.email,
-      password: body.password,
-    });
-
-    // Create session
-    req.session.userId = user.id;
-    req.session.email = user.email;
-
+  @Get('providers')
+  @Public()
+  @ApiOperation({ summary: 'Which sign-in methods this server offers besides a password' })
+  providers() {
     return {
-      success: true,
-      data: { id: user.id, email: user.email, name: user.name },
+      google: isConfigured('google'),
+      github: isConfigured('github'),
+      magicLink: this.mail.configured,
     };
+  }
+
+  @Post('register')
+  @Public()
+  @AuthLimit()
+  @ApiOperation({ summary: 'Create an account and sign in' })
+  async register(@Req() req: Request, @Body(new ZodPipe(registerSchema)) body: RegisterInput) {
+    return this.startSession(req, await this.auth.register(body));
   }
 
   @Post('login')
-  @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: 'Login with email and password' })
-  @ApiBody({ type: LoginDto })
-  @ApiResponse({ status: 200, description: 'Login successful' })
-  @ApiResponse({ status: 401, description: 'Invalid credentials' })
-  async login(
-    @Body() body: LoginDto,
-    @Req() req: Request,
-  ): Promise<{ success: true; data: { id: string; email: string; name: string } }> {
-    const user = await this.authService.login({
-      email: body.email,
-      password: body.password,
-    });
-
-    req.session.userId = user.id;
-    req.session.email = user.email;
-
-    return {
-      success: true,
-      data: { id: user.id, email: user.email, name: user.name },
-    };
+  @Public()
+  @AuthLimit()
+  @HttpCode(200)
+  @ApiOperation({ summary: 'Sign in with email and password' })
+  async login(@Req() req: Request, @Body(new ZodPipe(loginSchema)) body: LoginInput) {
+    return this.startSession(req, await this.auth.login(body));
   }
 
   @Post('logout')
-  @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: 'Logout and destroy session' })
-  @ApiResponse({ status: 200, description: 'Logged out successfully' })
-  async logout(
-    @Req() req: Request,
-    @Res({ passthrough: true }) res: Response,
-  ): Promise<{ success: true; message: string }> {
-    return new Promise((resolve, reject) => {
-      req.session.destroy((err) => {
-        if (err) {
-          reject(err);
-          return;
-        }
-        res.clearCookie('notch.sid');
-        resolve({ success: true, message: 'Logged out successfully' });
-      });
-    });
+  @Public()
+  @HttpCode(204)
+  @ApiOperation({ summary: 'Sign out' })
+  async logout(@Req() req: Request, @Res({ passthrough: true }) res: Response): Promise<void> {
+    const { sessionID } = req;
+    await new Promise<void>((resolve, reject) =>
+      req.session.destroy((error) => (error ? reject(error as Error) : resolve())),
+    );
+    this.realtime.endSession(sessionID);
+    res.clearCookie(SESSION_COOKIE, sessionCookieScope);
   }
 
   @Get('session')
-  @UseGuards(AuthenticatedGuard)
-  @ApiOperation({ summary: 'Get current user session data' })
-  @ApiResponse({ status: 200, description: 'Session data' })
-  @ApiResponse({ status: 401, description: 'Not authenticated' })
-  async getSession(@Req() req: Request): Promise<{
-    success: true;
-    data: {
-      id: string;
-      email: string;
-      name: string;
-      avatarUrl: string | null;
-      workspaces: Array<{ id: string; name: string; slug: string; role: string }>;
-    };
-  }> {
-    const userId = req.session.userId!;
-    const user = await this.authService.getUserWithWorkspaces(userId);
-
-    return { success: true, data: user };
-  }
-
-  @Get('google')
-  @ApiOperation({ summary: 'Initiate Google OAuth flow' })
-  @ApiResponse({ status: 302, description: 'Redirects to Google' })
-  async googleAuth(@Res() res: Response): Promise<void> {
-    const authUrl = this.googleStrategy.getAuthorizationUrl();
-    res.redirect(authUrl);
-  }
-
-  @Get('google/callback')
-  @ApiOperation({ summary: 'Google OAuth callback' })
-  async googleCallback(
-    @Req() req: Request,
-    @Res() res: Response,
-  ): Promise<void> {
-    const code = req.query['code'] as string;
-    if (!code) {
-      res.redirect(`${process.env['APP_URL'] || 'http://localhost:3000'}/auth/error?reason=no_code`);
-      return;
-    }
-
-    try {
-      const profile = await this.googleStrategy.validateCallback(code);
-      const user = await this.authService.handleOAuthLogin(profile);
-
-      req.session.userId = user.id;
-      req.session.email = user.email;
-
-      res.redirect(process.env['APP_URL'] || 'http://localhost:3000');
-    } catch (error) {
-      const message = error instanceof Error ? error.message : 'Unknown error';
-      res.redirect(
-        `${process.env['APP_URL'] || 'http://localhost:3000'}/auth/error?reason=${encodeURIComponent(message)}`,
-      );
-    }
-  }
-
-  @Get('github')
-  @ApiOperation({ summary: 'Initiate GitHub OAuth flow' })
-  @ApiResponse({ status: 302, description: 'Redirects to GitHub' })
-  async githubAuth(@Res() res: Response): Promise<void> {
-    const authUrl = this.githubStrategy.getAuthorizationUrl();
-    res.redirect(authUrl);
-  }
-
-  @Get('github/callback')
-  @ApiOperation({ summary: 'GitHub OAuth callback' })
-  async githubCallback(
-    @Req() req: Request,
-    @Res() res: Response,
-  ): Promise<void> {
-    const code = req.query['code'] as string;
-    if (!code) {
-      res.redirect(`${process.env['APP_URL'] || 'http://localhost:3000'}/auth/error?reason=no_code`);
-      return;
-    }
-
-    try {
-      const profile = await this.githubStrategy.validateCallback(code);
-      const user = await this.authService.handleOAuthLogin(profile);
-
-      req.session.userId = user.id;
-      req.session.email = user.email;
-
-      res.redirect(process.env['APP_URL'] || 'http://localhost:3000');
-    } catch (error) {
-      const message = error instanceof Error ? error.message : 'Unknown error';
-      res.redirect(
-        `${process.env['APP_URL'] || 'http://localhost:3000'}/auth/error?reason=${encodeURIComponent(message)}`,
-      );
-    }
+  @ApiOperation({ summary: 'The signed-in user with their workspaces and open invites' })
+  session(@CurrentUserId() userId: string) {
+    return this.describe(userId);
   }
 
   @Post('magic-link')
-  @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: 'Request a magic link for passwordless login' })
-  @ApiBody({ type: MagicLinkDto })
-  @ApiResponse({ status: 200, description: 'Magic link sent (if email exists)' })
-  async requestMagicLink(
-    @Body() body: MagicLinkDto,
-  ): Promise<{ success: true; message: string }> {
-    await this.authService.createMagicLink(body.email);
-
-    // Always return success to not reveal email existence
-    return {
-      success: true,
-      message: 'If an account exists with this email, a magic link has been sent',
-    };
+  @Public()
+  @AuthLimit()
+  @HttpCode(204)
+  @ApiOperation({ summary: 'Send a sign-in link by email' })
+  async magicLink(@Body(new ZodPipe(magicLinkSchema)) { email }: { email: string }): Promise<void> {
+    if (!this.mail.configured) {
+      throw new ServiceUnavailableException({
+        code: 'MAIL_NOT_CONFIGURED',
+        message: 'Email is not set up on this server',
+      });
+    }
+    await this.auth.sendMagicLink(email);
   }
 
   @Post('magic-link/verify')
-  @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: 'Verify a magic link token and create session' })
-  @ApiBody({ type: VerifyMagicLinkDto })
-  @ApiResponse({ status: 200, description: 'Login successful' })
-  @ApiResponse({ status: 400, description: 'Invalid or expired token' })
+  @Public()
+  @AuthLimit()
+  @HttpCode(200)
+  @ApiOperation({ summary: 'Sign in with the token of a sign-in link' })
   async verifyMagicLink(
-    @Body() body: VerifyMagicLinkDto,
     @Req() req: Request,
-  ): Promise<{ success: true; data: { id: string; email: string; name: string } }> {
-    const user = await this.authService.verifyMagicLink(body.token);
+    @Body(new ZodPipe(verifyMagicLinkSchema)) { token }: { token: string },
+  ) {
+    return this.startSession(req, await this.auth.loginWithMagicLink(token));
+  }
 
+  @Get(':provider')
+  @Public()
+  @ApiOperation({ summary: 'Start signing in with Google or GitHub' })
+  startOAuth(
+    @Param('provider', providerPipe) provider: Provider,
+    @Req() req: Request,
+    @Res() res: Response,
+  ): void {
+    if (!isConfigured(provider)) {
+      res.redirect(`${env.appUrl}/login?error=oauth_unavailable`);
+      return;
+    }
+    // Ties the callback to this browser, against forged sign-ins.
+    const state = randomBytes(32).toString('base64url');
+    req.session.oauthState = state;
+    res.redirect(authorizationUrl(provider, state));
+  }
+
+  @Get(':provider/callback')
+  @Public()
+  @ApiOperation({ summary: 'Where Google and GitHub return to' })
+  async finishOAuth(
+    @Param('provider', providerPipe) provider: Provider,
+    @Query('code') code: unknown,
+    @Query('state') state: unknown,
+    @Req() req: Request,
+    @Res() res: Response,
+  ): Promise<void> {
+    const expected = req.session.oauthState;
+    delete req.session.oauthState;
+    try {
+      if (!expected || state !== expected || typeof code !== 'string') {
+        throw new Error('State or code missing or wrong');
+      }
+      const user = await this.auth.loginWithOAuth(await fetchProfile(provider, code));
+      await this.startSession(req, user);
+      res.redirect(env.appUrl);
+    } catch (error) {
+      this.logger.warn(`${provider} sign-in failed: ${String(error)}`);
+      res.redirect(`${env.appUrl}/login?error=oauth_failed`);
+    }
+  }
+
+  /** A new session id on every sign-in, so an id planted beforehand is worthless. */
+  private async startSession(req: Request, user: SessionUser) {
+    await new Promise<void>((resolve, reject) =>
+      req.session.regenerate((error) => (error ? reject(error as Error) : resolve())),
+    );
     req.session.userId = user.id;
-    req.session.email = user.email;
+    req.session.sessionVersion = user.sessionVersion;
+    return this.describe(user.id);
+  }
 
+  private async describe(userId: string) {
     return {
-      success: true,
-      data: { id: user.id, email: user.email, name: user.name },
+      ...(await this.auth.profile(userId)),
+      workspaces: await this.workspaces.listForUser(userId),
+      invites: await this.workspaces.pendingInvites(userId),
     };
   }
 }

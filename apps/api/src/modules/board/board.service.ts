@@ -1,502 +1,287 @@
-import {
-  Injectable,
-  NotFoundException,
-  BadRequestException,
-  Logger,
-} from '@nestjs/common';
-import { PrismaService } from '../../common/prisma/prisma.service';
-import { AuditService } from '../audit/audit.service';
-import { v4 as uuidv4 } from 'uuid';
-import type { PaginatedResponse } from '@notch/shared/types';
+import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { Feature } from '@notch/shared/entitlements';
+import type {
+  BoardFilterInput,
+  CreateBoardInput,
+  CreateColumnInput,
+  UpdateBoardInput,
+  UpdateColumnInput,
+} from '@notch/shared/validation';
+import type { Tenant } from '../../common/access/access.decorators';
+import { page } from '../../common/envelope.interceptor';
+import { PrismaService, type Tx } from '../../common/prisma/prisma.service';
+import { SearchIndex } from '../ai/search-index.service';
+import { audit } from '../audit/audit';
+import { assertEntitled } from '../billing/entitlements';
+import { findProject } from '../project/project.service';
+import { RealtimeGateway } from '../realtime/realtime.gateway';
+import { cardInclude, POSITION_GAP, toCard } from '../task/task.shared';
 
-interface CreateBoardInput {
-  projectId: string;
-  name: string;
-  description?: string | null;
-}
+const DEFAULT_COLUMNS = [
+  { name: 'To Do', color: '#94a3b8', taskStatus: 'todo' },
+  { name: 'In Progress', color: '#3b82f6', taskStatus: 'in_progress' },
+  { name: 'In Review', color: '#f59e0b', taskStatus: 'in_review' },
+  { name: 'Done', color: '#22c55e', taskStatus: 'done' },
+];
 
-interface UpdateBoardInput {
-  name?: string;
-  description?: string | null;
-}
-
-interface CreateColumnInput {
-  boardId: string;
-  name: string;
-  color?: string | null;
-  wipLimit?: number | null;
-}
-
-interface UpdateColumnInput {
-  name?: string;
-  color?: string | null;
-  wipLimit?: number | null;
-}
-
-/** Gap-based position increment for ordering */
-const POSITION_GAP = 1000;
+const columnFields = {
+  id: true,
+  boardId: true,
+  name: true,
+  position: true,
+  color: true,
+  wipLimit: true,
+  taskStatus: true,
+} as const;
 
 @Injectable()
 export class BoardService {
-  private readonly logger = new Logger(BoardService.name);
-
   constructor(
     private readonly prisma: PrismaService,
-    private readonly auditService: AuditService,
+    private readonly realtime: RealtimeGateway,
+    private readonly index: SearchIndex,
   ) {}
 
-  // ── Board CRUD ──
-
-  async createBoard(
-    workspaceId: string,
-    userId: string,
-    input: CreateBoardInput,
-  ): Promise<Record<string, unknown>> {
-    // Verify project belongs to workspace
-    const project = await this.prisma.project.findFirst({
-      where: { id: input.projectId, workspaceId, deletedAt: null },
-    });
-
-    if (!project) {
-      throw new NotFoundException({
-        code: 'PROJECT_NOT_FOUND',
-        message: 'Project not found in this workspace',
+  /** Creates a board with the four default columns. */
+  create(tenant: Tenant, input: CreateBoardInput) {
+    const { workspaceId } = tenant;
+    return this.prisma.withTenant(workspaceId, async (tx) => {
+      await findProject(tx, workspaceId, input.projectId);
+      await assertEntitled(tx, workspaceId, Feature.MAX_BOARDS_PER_PROJECT, () =>
+        tx.board.count({ where: { workspaceId, projectId: input.projectId, deletedAt: null } }),
+      );
+      const board = await tx.board.create({
+        data: { workspaceId, ...input },
+        select: { id: true, name: true, description: true, projectId: true },
       });
-    }
-
-    const board = await this.prisma.board.create({
-      data: {
-        id: uuidv4(),
-        workspaceId,
-        projectId: input.projectId,
-        name: input.name,
-        description: input.description || null,
-      },
-      include: {
-        columns: {
-          orderBy: { position: 'asc' },
-        },
-      },
+      await tx.column.createMany({
+        data: DEFAULT_COLUMNS.map((column, i) => ({
+          workspaceId,
+          boardId: board.id,
+          position: (i + 1) * POSITION_GAP,
+          ...column,
+        })),
+      });
+      await audit(tx, tenant, {
+        action: 'created',
+        entityType: 'board',
+        entityId: board.id,
+        after: { name: board.name, projectId: board.projectId },
+      });
+      return board;
     });
-
-    await this.auditService.log({
-      workspaceId,
-      userId,
-      action: 'created',
-      entityType: 'board',
-      entityId: board.id,
-      after: { name: board.name, projectId: board.projectId },
-    });
-
-    return {
-      id: board.id,
-      projectId: board.projectId,
-      name: board.name,
-      description: board.description,
-      columns: board.columns,
-      createdAt: board.createdAt,
-      updatedAt: board.updatedAt,
-    };
   }
 
-  async getBoardById(
-    workspaceId: string,
-    boardId: string,
-  ): Promise<Record<string, unknown>> {
-    const board = await this.prisma.board.findFirst({
-      where: { id: boardId, workspaceId, deletedAt: null },
-      include: {
-        columns: {
-          orderBy: { position: 'asc' },
-          include: {
-            tasks: {
-              where: { deletedAt: null },
-              orderBy: { position: 'asc' },
-              include: {
-                assignee: {
-                  select: { id: true, name: true, avatarUrl: true },
-                },
-                labels: {
-                  include: {
-                    label: true,
-                  },
-                },
-                _count: {
-                  select: { subtasks: true, comments: true },
-                },
+  list({ workspaceId }: Tenant, query: BoardFilterInput) {
+    const where = { workspaceId, deletedAt: null, projectId: query.projectId };
+    return this.prisma.withTenant(workspaceId, async (tx) => {
+      const boards = await tx.board.findMany({
+        where,
+        orderBy: { createdAt: 'desc' },
+        skip: (query.page - 1) * query.limit,
+        take: query.limit,
+        select: { id: true, name: true, description: true, projectId: true, updatedAt: true },
+      });
+      return page(boards, await tx.board.count({ where }), query);
+    });
+  }
+
+  /** The board as the web app draws it: columns in order, each with its cards. */
+  get({ workspaceId }: Tenant, boardId: string) {
+    return this.prisma.withTenant(workspaceId, async (tx) => {
+      const board = await tx.board.findFirst({
+        where: { id: boardId, workspaceId, deletedAt: null },
+        select: {
+          id: true,
+          name: true,
+          description: true,
+          project: { select: { id: true, name: true, color: true } },
+          columns: {
+            orderBy: { position: 'asc' },
+            select: {
+              ...columnFields,
+              tasks: {
+                where: { deletedAt: null },
+                orderBy: [{ position: 'asc' }, { createdAt: 'asc' }],
+                include: cardInclude,
               },
             },
           },
         },
-        project: {
-          select: { id: true, name: true, color: true },
-        },
-      },
-    });
-
-    if (!board) {
-      throw new NotFoundException({
-        code: 'BOARD_NOT_FOUND',
-        message: 'Board not found',
       });
-    }
-
-    return {
-      id: board.id,
-      projectId: board.projectId,
-      project: board.project,
-      name: board.name,
-      description: board.description,
-      columns: board.columns.map((col) => ({
-        id: col.id,
-        name: col.name,
-        position: col.position,
-        color: col.color,
-        wipLimit: col.wipLimit,
-        tasks: col.tasks.map((task) => ({
-          id: task.id,
-          title: task.title,
-          description: task.description,
-          position: task.position,
-          priority: task.priority,
-          status: task.status,
-          assignee: task.assignee,
-          dueDate: task.dueDate,
-          labels: task.labels.map((tl) => tl.label),
-          subtaskCount: task._count.subtasks,
-          commentCount: task._count.comments,
-        })),
-      })),
-      createdAt: board.createdAt,
-      updatedAt: board.updatedAt,
-    };
-  }
-
-  async listBoards(
-    workspaceId: string,
-    projectId: string | undefined,
-    page: number,
-    limit: number,
-  ): Promise<PaginatedResponse<Record<string, unknown>>> {
-    const skip = (page - 1) * limit;
-    const where = {
-      workspaceId,
-      deletedAt: null,
-      ...(projectId && { projectId }),
-    };
-
-    const [boards, total] = await Promise.all([
-      this.prisma.board.findMany({
-        where,
-        include: {
-          project: {
-            select: { id: true, name: true, color: true },
-          },
-          _count: {
-            select: { columns: true },
-          },
-        },
-        skip,
-        take: limit,
-        orderBy: { createdAt: 'desc' },
-      }),
-      this.prisma.board.count({ where }),
-    ]);
-
-    return {
-      data: boards.map((b) => ({
-        id: b.id,
-        projectId: b.projectId,
-        project: b.project,
-        name: b.name,
-        description: b.description,
-        columnCount: b._count.columns,
-        createdAt: b.createdAt,
-        updatedAt: b.updatedAt,
-      })),
-      meta: {
-        total,
-        page,
-        limit,
-        totalPages: Math.ceil(total / limit),
-      },
-    };
-  }
-
-  async updateBoard(
-    workspaceId: string,
-    boardId: string,
-    userId: string,
-    input: UpdateBoardInput,
-  ): Promise<Record<string, unknown>> {
-    const board = await this.prisma.board.findFirst({
-      where: { id: boardId, workspaceId, deletedAt: null },
-    });
-
-    if (!board) {
-      throw new NotFoundException({
-        code: 'BOARD_NOT_FOUND',
-        message: 'Board not found',
-      });
-    }
-
-    const before = { name: board.name, description: board.description };
-
-    const updated = await this.prisma.board.update({
-      where: { id: boardId },
-      data: {
-        ...(input.name !== undefined && { name: input.name }),
-        ...(input.description !== undefined && { description: input.description }),
-      },
-    });
-
-    await this.auditService.log({
-      workspaceId,
-      userId,
-      action: 'updated',
-      entityType: 'board',
-      entityId: boardId,
-      before,
-      after: { name: updated.name, description: updated.description },
-    });
-
-    return {
-      id: updated.id,
-      projectId: updated.projectId,
-      name: updated.name,
-      description: updated.description,
-      createdAt: updated.createdAt,
-      updatedAt: updated.updatedAt,
-    };
-  }
-
-  async deleteBoard(
-    workspaceId: string,
-    boardId: string,
-    userId: string,
-  ): Promise<void> {
-    const board = await this.prisma.board.findFirst({
-      where: { id: boardId, workspaceId, deletedAt: null },
-    });
-
-    if (!board) {
-      throw new NotFoundException({
-        code: 'BOARD_NOT_FOUND',
-        message: 'Board not found',
-      });
-    }
-
-    // Soft delete (Prisma middleware converts delete to update)
-    await this.prisma.board.delete({
-      where: { id: boardId },
-    });
-
-    await this.auditService.log({
-      workspaceId,
-      userId,
-      action: 'deleted',
-      entityType: 'board',
-      entityId: boardId,
+      if (!board) throw boardNotFound();
+      return {
+        ...board,
+        columns: board.columns.map((column) => ({ ...column, tasks: column.tasks.map(toCard) })),
+      };
     });
   }
 
-  // ── Column CRUD ──
-
-  async createColumn(
-    workspaceId: string,
-    userId: string,
-    input: CreateColumnInput,
-  ): Promise<Record<string, unknown>> {
-    const board = await this.prisma.board.findFirst({
-      where: { id: input.boardId, workspaceId, deletedAt: null },
-    });
-
-    if (!board) {
-      throw new NotFoundException({
-        code: 'BOARD_NOT_FOUND',
-        message: 'Board not found',
+  async update(tenant: Tenant, boardId: string, input: UpdateBoardInput) {
+    const { workspaceId } = tenant;
+    const board = await this.prisma.withTenant(workspaceId, async (tx) => {
+      const before = await findBoard(tx, workspaceId, boardId);
+      const after = await tx.board.update({
+        where: { id: boardId },
+        data: input,
+        select: { id: true, name: true, description: true, projectId: true },
       });
-    }
-
-    // Get the max position in this board to place the new column at the end
-    const lastColumn = await this.prisma.column.findFirst({
-      where: { boardId: input.boardId },
-      orderBy: { position: 'desc' },
-      select: { position: true },
+      await audit(tx, tenant, {
+        action: 'updated',
+        entityType: 'board',
+        entityId: boardId,
+        before: { name: before.name, description: before.description },
+        after: { name: after.name, description: after.description },
+      });
+      return after;
     });
-
-    const position = lastColumn ? lastColumn.position + POSITION_GAP : POSITION_GAP;
-
-    const column = await this.prisma.column.create({
-      data: {
-        id: uuidv4(),
-        workspaceId,
-        boardId: input.boardId,
-        name: input.name,
-        position,
-        color: input.color || null,
-        wipLimit: input.wipLimit ?? null,
-      },
-    });
-
-    await this.auditService.log({
-      workspaceId,
-      userId,
-      action: 'created',
-      entityType: 'column',
-      entityId: column.id,
-      after: { name: column.name, boardId: column.boardId, position: column.position },
-    });
-
-    return {
-      id: column.id,
-      boardId: column.boardId,
-      name: column.name,
-      position: column.position,
-      color: column.color,
-      wipLimit: column.wipLimit,
-      createdAt: column.createdAt,
-      updatedAt: column.updatedAt,
-    };
+    this.realtime.boardChanged(workspaceId, boardId);
+    return board;
   }
 
-  async updateColumn(
-    workspaceId: string,
-    columnId: string,
-    userId: string,
-    input: UpdateColumnInput,
-  ): Promise<Record<string, unknown>> {
-    const column = await this.prisma.column.findFirst({
-      where: { id: columnId, workspaceId },
-    });
-
-    if (!column) {
-      throw new NotFoundException({
-        code: 'COLUMN_NOT_FOUND',
-        message: 'Column not found',
+  /** Soft-deletes the board and its tasks. */
+  async delete(tenant: Tenant, boardId: string): Promise<void> {
+    const { workspaceId } = tenant;
+    await this.prisma.withTenant(workspaceId, async (tx) => {
+      const { name } = await findBoard(tx, workspaceId, boardId);
+      const deletedAt = new Date();
+      await this.index.removeTasks(tx, workspaceId, { boardId });
+      await tx.task.updateMany({
+        where: { workspaceId, boardId, deletedAt: null },
+        data: { deletedAt },
       });
-    }
-
-    const before = { name: column.name, color: column.color, wipLimit: column.wipLimit };
-
-    const updated = await this.prisma.column.update({
-      where: { id: columnId },
-      data: {
-        ...(input.name !== undefined && { name: input.name }),
-        ...(input.color !== undefined && { color: input.color }),
-        ...(input.wipLimit !== undefined && { wipLimit: input.wipLimit }),
-      },
+      await tx.board.update({ where: { id: boardId }, data: { deletedAt } });
+      await audit(tx, tenant, {
+        action: 'deleted',
+        entityType: 'board',
+        entityId: boardId,
+        before: { name },
+      });
     });
-
-    await this.auditService.log({
-      workspaceId,
-      userId,
-      action: 'updated',
-      entityType: 'column',
-      entityId: columnId,
-      before,
-      after: { name: updated.name, color: updated.color, wipLimit: updated.wipLimit },
-    });
-
-    return {
-      id: updated.id,
-      boardId: updated.boardId,
-      name: updated.name,
-      position: updated.position,
-      color: updated.color,
-      wipLimit: updated.wipLimit,
-      createdAt: updated.createdAt,
-      updatedAt: updated.updatedAt,
-    };
+    this.realtime.boardChanged(workspaceId, boardId);
   }
 
-  async deleteColumn(
-    workspaceId: string,
-    columnId: string,
-    userId: string,
-  ): Promise<void> {
-    const column = await this.prisma.column.findFirst({
-      where: { id: columnId, workspaceId },
-      include: { _count: { select: { tasks: true } } },
-    });
+  // ── Columns ──
 
-    if (!column) {
-      throw new NotFoundException({
-        code: 'COLUMN_NOT_FOUND',
-        message: 'Column not found',
+  async createColumn(tenant: Tenant, boardId: string, input: CreateColumnInput) {
+    const { workspaceId } = tenant;
+    const column = await this.prisma.withTenant(workspaceId, async (tx) => {
+      await findBoard(tx, workspaceId, boardId);
+      const { _max } = await tx.column.aggregate({
+        where: { workspaceId, boardId },
+        _max: { position: true },
       });
-    }
-
-    if (column._count.tasks > 0) {
-      throw new BadRequestException({
-        code: 'COLUMN_HAS_TASKS',
-        message: 'Cannot delete a column that contains tasks. Move or delete tasks first.',
+      const column = await tx.column.create({
+        data: { workspaceId, boardId, position: (_max.position ?? 0) + POSITION_GAP, ...input },
+        select: columnFields,
       });
-    }
-
-    await this.prisma.column.delete({
-      where: { id: columnId },
+      await audit(tx, tenant, {
+        action: 'created',
+        entityType: 'column',
+        entityId: column.id,
+        after: { name: column.name, boardId },
+      });
+      return column;
     });
-
-    await this.auditService.log({
-      workspaceId,
-      userId,
-      action: 'deleted',
-      entityType: 'column',
-      entityId: columnId,
-    });
+    this.realtime.boardChanged(workspaceId, boardId);
+    return column;
   }
 
-  /**
-   * Reorder columns within a board.
-   * Accepts an ordered array of column IDs and reassigns positions using gap-based positioning.
-   */
-  async reorderColumns(
-    workspaceId: string,
-    boardId: string,
-    columnIds: string[],
-    userId: string,
-  ): Promise<Array<{ id: string; position: number }>> {
-    // Verify all columns belong to this board
-    const columns = await this.prisma.column.findMany({
-      where: { boardId, workspaceId },
-      select: { id: true },
+  async updateColumn(tenant: Tenant, boardId: string, columnId: string, input: UpdateColumnInput) {
+    const { workspaceId } = tenant;
+    const column = await this.prisma.withTenant(workspaceId, async (tx) => {
+      const before = await findColumn(tx, workspaceId, boardId, columnId);
+      const after = await tx.column.update({
+        where: { id: columnId },
+        data: input,
+        select: columnFields,
+      });
+      await audit(tx, tenant, {
+        action: 'updated',
+        entityType: 'column',
+        entityId: columnId,
+        before,
+        after,
+      });
+      return after;
     });
+    this.realtime.boardChanged(workspaceId, boardId);
+    return column;
+  }
 
-    const existingIds = new Set(columns.map((c) => c.id));
-    for (const id of columnIds) {
-      if (!existingIds.has(id)) {
+  async deleteColumn(tenant: Tenant, boardId: string, columnId: string): Promise<void> {
+    const { workspaceId } = tenant;
+    await this.prisma.withTenant(workspaceId, async (tx) => {
+      // Blocks tasks from being added while we check that there are none.
+      await tx.$queryRaw`SELECT id FROM columns WHERE id = ${columnId}::uuid FOR UPDATE`;
+      const { name } = await findColumn(tx, workspaceId, boardId, columnId);
+      if (await tx.task.count({ where: { workspaceId, columnId, deletedAt: null } })) {
         throw new BadRequestException({
-          code: 'INVALID_COLUMN_ID',
-          message: `Column ${id} does not belong to this board`,
+          code: 'COLUMN_HAS_TASKS',
+          message: 'Move or delete the tasks in this column first',
         });
       }
-    }
-
-    // Assign new positions using gap-based ordering
-    const updates = columnIds.map((id, index) => ({
-      id,
-      position: (index + 1) * POSITION_GAP,
-    }));
-
-    await this.prisma.$transaction(
-      updates.map((u) =>
-        this.prisma.column.update({
-          where: { id: u.id },
-          data: { position: u.position },
-        }),
-      ),
-    );
-
-    await this.auditService.log({
-      workspaceId,
-      userId,
-      action: 'reordered',
-      entityType: 'column',
-      entityId: boardId,
-      after: { columnOrder: columnIds },
+      await tx.column.delete({ where: { id: columnId } });
+      await audit(tx, tenant, {
+        action: 'deleted',
+        entityType: 'column',
+        entityId: columnId,
+        before: { name, boardId },
+      });
     });
-
-    return updates;
+    this.realtime.boardChanged(workspaceId, boardId);
   }
+
+  /** Takes the ids of all columns of the board in their new order. */
+  async reorderColumns(tenant: Tenant, boardId: string, columnIds: string[]): Promise<void> {
+    const { workspaceId } = tenant;
+    await this.prisma.withTenant(workspaceId, async (tx) => {
+      await findBoard(tx, workspaceId, boardId);
+      const columns = await tx.column.findMany({
+        where: { workspaceId, boardId },
+        select: { id: true },
+      });
+      const wanted = new Set(columnIds);
+      if (
+        wanted.size !== columnIds.length ||
+        wanted.size !== columns.length ||
+        !columns.every((c) => wanted.has(c.id))
+      ) {
+        throw new BadRequestException({
+          code: 'COLUMN_MISMATCH',
+          message: 'List every column of this board exactly once',
+        });
+      }
+      for (const [i, id] of columnIds.entries()) {
+        await tx.column.update({ where: { id }, data: { position: (i + 1) * POSITION_GAP } });
+      }
+      await audit(tx, tenant, {
+        action: 'reordered',
+        entityType: 'board',
+        entityId: boardId,
+        after: { columnIds },
+      });
+    });
+    this.realtime.boardChanged(workspaceId, boardId);
+  }
+}
+
+const boardNotFound = () =>
+  new NotFoundException({ code: 'BOARD_NOT_FOUND', message: 'Board not found' });
+
+async function findBoard(tx: Tx, workspaceId: string, id: string) {
+  const board = await tx.board.findFirst({ where: { id, workspaceId, deletedAt: null } });
+  if (!board) throw boardNotFound();
+  return board;
+}
+
+async function findColumn(tx: Tx, workspaceId: string, boardId: string, id: string) {
+  const column = await tx.column.findFirst({
+    where: { id, workspaceId, boardId, board: { deletedAt: null } },
+    select: columnFields,
+  });
+  if (!column) {
+    throw new NotFoundException({ code: 'COLUMN_NOT_FOUND', message: 'Column not found' });
+  }
+  return column;
 }

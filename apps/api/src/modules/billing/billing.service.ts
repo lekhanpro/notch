@@ -1,168 +1,216 @@
-import { Injectable, NotFoundException, BadRequestException } from '@nestjs/common';
+import {
+  ConflictException,
+  Injectable,
+  Logger,
+  NotFoundException,
+  ServiceUnavailableException,
+} from '@nestjs/common';
+import { Plan } from '@notch/shared/entitlements';
 import Stripe from 'stripe';
+import type { Tenant } from '../../common/access/access.decorators';
+import { env } from '../../common/env';
 import { PrismaService } from '../../common/prisma/prisma.service';
+import { countAiQueriesThisMonth } from './entitlements';
 
-const stripe = new Stripe(process.env.STRIPE_SECRET_KEY || '', {
-  apiVersion: '2024-12-18.acacia',
-});
+const TRIAL_DAYS = 14;
 
-const PLAN_PRICE_MAP: Record<string, string> = {
-  pro: process.env.STRIPE_PRO_PRICE_ID || 'price_pro',
-  business: process.env.STRIPE_BUSINESS_PRICE_ID || 'price_business',
-  enterprise: process.env.STRIPE_ENTERPRISE_PRICE_ID || 'price_enterprise',
+const PRICES: Partial<Record<Plan, string>> = {
+  [Plan.PRO]: env.stripeProPriceId,
+  [Plan.BUSINESS]: env.stripeBusinessPriceId,
 };
+
+/** Statuses in which the customer gets what they pay for. past_due is Stripe's retry period. */
+const ENTITLED = new Set<string>(['active', 'trialing', 'past_due']);
 
 @Injectable()
 export class BillingService {
+  private readonly logger = new Logger(BillingService.name);
+  private readonly stripe = env.stripeSecretKey ? new Stripe(env.stripeSecretKey) : null;
+
   constructor(private readonly prisma: PrismaService) {}
 
-  async createCheckoutSession(workspaceId: string, userId: string): Promise<string> {
-    const workspace = await this.prisma.workspace.findUnique({
-      where: { id: workspaceId },
-      include: { billingCustomer: true },
-    });
-    if (!workspace) throw new NotFoundException('Workspace not found');
-
-    let customerId = workspace.billingCustomer?.stripeCustomerId;
-    if (!customerId) {
-      const customer = await stripe.customers.create({
-        metadata: { workspaceId, userId },
-      });
-      customerId = customer.id;
-
-      await this.prisma.billingCustomer.create({
-        data: {
-          workspaceId,
-          stripeCustomerId: customerId,
-          plan: 'free',
-          status: 'active',
+  overview({ workspaceId }: Tenant) {
+    return this.prisma.withTenant(workspaceId, async (tx) => {
+      const { plan } = await tx.workspace.findUniqueOrThrow({ where: { id: workspaceId } });
+      const billing = await tx.billingCustomer.findUnique({ where: { workspaceId } });
+      return {
+        configured: this.stripe !== null,
+        plan,
+        status: billing?.status ?? 'active',
+        currentPeriodEnd: billing?.currentPeriodEnd ?? null,
+        hasSubscription: !!billing?.stripeSubscriptionId && billing.status !== 'canceled',
+        usage: {
+          members: await tx.workspaceMember.count({ where: { workspaceId } }),
+          projects: await tx.project.count({ where: { workspaceId, deletedAt: null } }),
+          aiQueriesThisMonth: await countAiQueriesThisMonth(tx, workspaceId),
         },
+      };
+    });
+  }
+
+  /** Starts a Stripe Checkout for a first subscription and returns its URL. */
+  async checkout(tenant: Tenant, plan: Plan): Promise<{ url: string }> {
+    const { workspaceId } = tenant;
+    const stripe = this.requireStripe();
+    const price = PRICES[plan];
+    if (!price) throw notConfigured();
+
+    const { slug, billing, members } = await this.prisma.withTenant(workspaceId, async (tx) => ({
+      slug: (await tx.workspace.findUniqueOrThrow({ where: { id: workspaceId } })).slug,
+      billing: await tx.billingCustomer.findUnique({ where: { workspaceId } }),
+      members: await tx.workspaceMember.count({ where: { workspaceId } }),
+    }));
+    if (billing?.stripeSubscriptionId && billing.status !== 'canceled') {
+      throw new ConflictException({
+        code: 'ALREADY_SUBSCRIBED',
+        message: 'Change the plan in the customer portal',
       });
     }
 
-    const session = await stripe.checkout.sessions.create({
-      customer: customerId,
-      mode: 'subscription',
-      line_items: [{ price: PLAN_PRICE_MAP['pro'], quantity: 1 }],
-      success_url: `${process.env.APP_URL}/${workspace.slug}/settings/billing?success=true`,
-      cancel_url: `${process.env.APP_URL}/${workspace.slug}/settings/billing?canceled=true`,
-      metadata: { workspaceId },
-      subscription_data: { trial_period_days: 14 },
-    });
+    let customer = billing?.stripeCustomerId;
+    if (!customer) {
+      // The key makes parallel requests get the same customer.
+      const created = await stripe.customers.create(
+        { metadata: { workspaceId } },
+        { idempotencyKey: `customer-${workspaceId}` },
+      );
+      customer = created.id;
+      // Webhooks find the workspace through this row, so it exists before the checkout does.
+      const stripeCustomerId = customer;
+      await this.prisma.withTenant(workspaceId, (tx) =>
+        tx.billingCustomer.createMany({
+          data: [{ workspaceId, stripeCustomerId }],
+          skipDuplicates: true,
+        }),
+      );
+    }
 
-    return session.url!;
+    const back = `${env.appUrl}/${slug}/settings/billing`;
+    const session = await stripe.checkout.sessions.create({
+      customer,
+      mode: 'subscription',
+      line_items: [{ price, quantity: members }],
+      success_url: `${back}?checkout=success`,
+      cancel_url: back,
+      // One trial per workspace, not one per checkout.
+      subscription_data: billing?.stripeSubscriptionId ? {} : { trial_period_days: TRIAL_DAYS },
+    });
+    if (!session.url) throw new Error('Stripe returned a checkout session without a URL');
+    return { url: session.url };
   }
 
-  async createPortalSession(workspaceId: string): Promise<string> {
-    const billing = await this.prisma.billingCustomer.findUnique({
-      where: { workspaceId },
-    });
-    if (!billing) throw new NotFoundException('No billing customer found');
-
+  /** Opens the Stripe customer portal: payment method, invoices, plan and cancellation. */
+  async portal({ workspaceId }: Tenant): Promise<{ url: string }> {
+    const stripe = this.requireStripe();
+    const { slug, billing } = await this.prisma.withTenant(workspaceId, async (tx) => ({
+      slug: (await tx.workspace.findUniqueOrThrow({ where: { id: workspaceId } })).slug,
+      billing: await tx.billingCustomer.findUnique({ where: { workspaceId } }),
+    }));
+    if (!billing) throw new NotFoundException('This workspace has no billing account yet');
     const session = await stripe.billingPortal.sessions.create({
       customer: billing.stripeCustomerId,
-      return_url: `${process.env.APP_URL}/settings/billing`,
+      return_url: `${env.appUrl}/${slug}/settings/billing`,
     });
-
-    return session.url;
+    return { url: session.url };
   }
 
-  async getPlans() {
-    return [
-      { id: 'free', name: 'Free', price: 0, interval: 'month', features: ['5 members', '3 projects', '100MB storage'] },
-      { id: 'pro', name: 'Pro', price: 12, interval: 'month', features: ['25 members', '20 projects', '5GB storage', 'AI queries'] },
-      { id: 'business', name: 'Business', price: 24, interval: 'month', features: ['100 members', 'Unlimited projects', '50GB storage', 'Custom roles', 'SSO'] },
-      { id: 'enterprise', name: 'Enterprise', price: null, interval: 'month', features: ['Unlimited everything', 'SAML SSO', 'Dedicated DB', 'SLA'] },
-    ];
+  /** Checks the signature over the raw body. Throws if it does not match. */
+  verifyEvent(rawBody: Buffer, signature: string): Stripe.Event {
+    if (!env.stripeWebhookSecret) throw notConfigured();
+    return this.requireStripe().webhooks.constructEvent(
+      rawBody,
+      signature,
+      env.stripeWebhookSecret,
+    );
   }
 
-  async getSubscription(workspaceId: string) {
-    const billing = await this.prisma.billingCustomer.findUnique({
-      where: { workspaceId },
-    });
-    return billing ?? { plan: 'free', status: 'active' };
-  }
-
-  async getUsage(workspaceId: string) {
-    const [memberCount, projectCount, taskCount] = await Promise.all([
-      this.prisma.workspaceMember.count({ where: { workspaceId } }),
-      this.prisma.project.count({ where: { workspaceId, deletedAt: null } }),
-      this.prisma.task.count({ where: { workspaceId, deletedAt: null } }),
-    ]);
-    return { members: memberCount, projects: projectCount, tasks: taskCount };
-  }
-
-  async handleWebhookEvent(event: Stripe.Event): Promise<void> {
-    // Idempotency check
-    const existing = await this.prisma.processedWebhookEvent.findUnique({
-      where: { stripeEventId: event.id },
-    });
-    if (existing) return;
-
-    switch (event.type) {
-      case 'checkout.session.completed': {
-        const session = event.data.object as Stripe.Checkout.Session;
-        const workspaceId = session.metadata?.workspaceId;
-        if (workspaceId && session.subscription) {
-          await this.prisma.billingCustomer.upsert({
-            where: { workspaceId },
-            update: {
-              stripeSubscriptionId: session.subscription as string,
-              plan: 'pro',
-              status: 'active',
-            },
-            create: {
-              workspaceId,
-              stripeCustomerId: session.customer as string,
-              stripeSubscriptionId: session.subscription as string,
-              plan: 'pro',
-              status: 'active',
-            },
-          });
-        }
-        break;
-      }
-
-      case 'customer.subscription.updated': {
-        const subscription = event.data.object as Stripe.Subscription;
-        await this.prisma.billingCustomer.updateMany({
-          where: { stripeSubscriptionId: subscription.id },
-          data: {
-            status: subscription.status === 'active' ? 'active' : 'past_due',
-            currentPeriodEnd: new Date(subscription.current_period_end * 1000),
-          },
-        });
-        break;
-      }
-
-      case 'customer.subscription.deleted': {
-        const subscription = event.data.object as Stripe.Subscription;
-        await this.prisma.billingCustomer.updateMany({
-          where: { stripeSubscriptionId: subscription.id },
-          data: { status: 'canceled', plan: 'free' },
-        });
-        break;
-      }
-
-      case 'invoice.payment_failed': {
-        const invoice = event.data.object as Stripe.Invoice;
-        if (invoice.subscription) {
-          await this.prisma.billingCustomer.updateMany({
-            where: { stripeSubscriptionId: invoice.subscription as string },
-            data: { status: 'past_due' },
-          });
-        }
-        break;
-      }
+  /**
+   * Applies a verified event at most once. The event id is recorded in the same
+   * transaction as its effect, so a failure leaves neither and Stripe's retry works.
+   */
+  async handleEvent(event: Stripe.Event): Promise<void> {
+    if (
+      event.type !== 'customer.subscription.created' &&
+      event.type !== 'customer.subscription.updated' &&
+      event.type !== 'customer.subscription.deleted'
+    ) {
+      return;
+    }
+    const subscription = event.data.object;
+    const customerId =
+      typeof subscription.customer === 'string' ? subscription.customer : subscription.customer.id;
+    const known = await this.prisma.withStripeCustomer(customerId, (tx) =>
+      tx.billingCustomer.findUnique({ where: { stripeCustomerId: customerId } }),
+    );
+    if (!known) {
+      this.logger.warn(`Ignored ${event.type}: customer belongs to no workspace`);
+      return;
     }
 
-    // Record processed event for idempotency
-    await this.prisma.processedWebhookEvent.create({
-      data: {
-        stripeEventId: event.id,
-        eventType: event.type,
-        processedAt: new Date(),
-      },
+    const { workspaceId } = known;
+    const eventAt = new Date(event.created * 1000);
+    await this.prisma.withTenant(workspaceId, async (tx) => {
+      const { count } = await tx.processedWebhookEvent.createMany({
+        data: [{ stripeEventId: event.id, eventType: event.type }],
+        skipDuplicates: true,
+      });
+      if (count === 0) return;
+
+      // Events for one workspace are applied one after the other.
+      await tx.$queryRaw`SELECT id FROM workspaces WHERE id = ${workspaceId}::uuid FOR UPDATE`;
+      const billing = await tx.billingCustomer.findUniqueOrThrow({ where: { workspaceId } });
+      if (isStale(event, billing)) return;
+
+      const item = subscription.items.data[0];
+      const entitled = ENTITLED.has(subscription.status);
+      const plan = entitled ? planOf(item?.price.id) : Plan.FREE;
+      await tx.billingCustomer.update({
+        where: { workspaceId },
+        data: {
+          stripeSubscriptionId: subscription.id,
+          plan,
+          status: subscription.status,
+          lastEventAt: eventAt,
+          trialEndsAt: subscription.trial_end ? new Date(subscription.trial_end * 1000) : null,
+          currentPeriodEnd: item ? new Date(item.current_period_end * 1000) : null,
+        },
+      });
+      await tx.workspace.update({ where: { id: workspaceId }, data: { plan } });
     });
   }
+
+  private requireStripe(): Stripe {
+    if (!this.stripe) throw notConfigured();
+    return this.stripe;
+  }
 }
+
+/** Stripe does not deliver events in order. */
+function isStale(
+  event: Stripe.Event & { data: { object: { id: string } } },
+  billing: { lastEventAt: Date | null; stripeSubscriptionId: string | null; status: string },
+): boolean {
+  const { lastEventAt } = billing;
+  if (!lastEventAt) return false;
+  const age = event.created * 1000 - lastEventAt.getTime();
+  // "created" and "updated" often share a second; "created" always comes first.
+  if (age < 0 || (age === 0 && event.type === 'customer.subscription.created')) return true;
+  // The end of an old subscription must not touch the one that replaced it.
+  return (
+    event.type === 'customer.subscription.deleted' &&
+    billing.stripeSubscriptionId !== event.data.object.id
+  );
+}
+
+function planOf(priceId: string | undefined): Plan {
+  const match = Object.entries(PRICES).find(([, price]) => price && price === priceId);
+  // Failing makes Stripe retry, so nothing is lost once the price id is configured.
+  if (!match) throw new Error(`No plan is configured for Stripe price ${priceId}`);
+  return match[0] as Plan;
+}
+
+const notConfigured = () =>
+  new ServiceUnavailableException({
+    code: 'BILLING_NOT_CONFIGURED',
+    message: 'Billing is not set up on this server',
+  });

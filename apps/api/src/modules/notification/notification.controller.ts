@@ -1,68 +1,47 @@
+import { Controller, Get, HttpCode, Patch, Query } from '@nestjs/common';
+import { ApiOperation, ApiTags } from '@nestjs/swagger';
+import { paginationSchema, type PaginationInput } from '@notch/shared/validation';
 import {
-  Controller,
-  Get,
-  Patch,
-  Param,
-  Query,
-  Req,
-  UseGuards,
-  HttpCode,
-  HttpStatus,
-} from '@nestjs/common';
-import { ApiTags, ApiOperation } from '@nestjs/swagger';
+  CurrentTenant,
+  RequirePermission,
+  type Tenant,
+} from '../../common/access/access.decorators';
+import { IdParam, ZodPipe } from '../../common/zod.pipe';
 import { NotificationService } from './notification.service';
-import { AuthenticatedGuard } from '../../common/guards/authenticated.guard';
 
-@ApiTags('Notifications')
+@ApiTags('notifications')
 @Controller('workspaces/:workspaceId/notifications')
-@UseGuards(AuthenticatedGuard)
+@RequirePermission('workspace:read')
 export class NotificationController {
-  constructor(private readonly notificationService: NotificationService) {}
+  constructor(private readonly notifications: NotificationService) {}
 
   @Get()
-  @ApiOperation({ summary: 'List notifications for current user' })
-  async findAll(
-    @Req() req: any,
-    @Param('workspaceId') workspaceId: string,
-    @Query('page') page = 1,
-    @Query('limit') limit = 20,
-    @Query('unreadOnly') unreadOnly?: string,
+  @ApiOperation({ summary: 'List your notifications in this workspace' })
+  list(
+    @CurrentTenant() tenant: Tenant,
+    @Query(new ZodPipe(paginationSchema)) query: PaginationInput,
   ) {
-    return this.notificationService.findForUser(
-      workspaceId,
-      req.session.userId,
-      +page,
-      +limit,
-      unreadOnly === 'true',
-    );
+    return this.notifications.list(tenant, query);
   }
 
   @Get('unread-count')
-  @ApiOperation({ summary: 'Get unread notification count' })
-  async unreadCount(@Req() req: any, @Param('workspaceId') workspaceId: string) {
-    const count = await this.notificationService.getUnreadCount(
-      workspaceId,
-      req.session.userId,
-    );
-    return { count };
+  @ApiOperation({ summary: 'Count your unread notifications' })
+  async unreadCount(@CurrentTenant() tenant: Tenant) {
+    return { count: await this.notifications.unreadCount(tenant) };
+  }
+
+  // Before :id/read, which would otherwise match first.
+  @Patch('read-all')
+  @HttpCode(204)
+  @ApiOperation({ summary: 'Mark all your notifications as read' })
+  readAll(@CurrentTenant() tenant: Tenant) {
+    return this.notifications.markRead(tenant);
   }
 
   @Patch(':id/read')
-  @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: 'Mark notification as read' })
-  async markRead(
-    @Req() req: any,
-    @Param('workspaceId') workspaceId: string,
-    @Param('id') id: string,
-  ) {
-    return this.notificationService.markRead(workspaceId, id, req.session.userId);
-  }
-
-  @Patch('read-all')
-  @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: 'Mark all notifications as read' })
-  async markAllRead(@Req() req: any, @Param('workspaceId') workspaceId: string) {
-    await this.notificationService.markAllRead(workspaceId, req.session.userId);
-    return { success: true };
+  @HttpCode(204)
+  @ApiOperation({ summary: 'Mark one notification as read' })
+  read(@CurrentTenant() tenant: Tenant, @IdParam('id') id: string) {
+    return this.notifications.markRead(tenant, id);
   }
 }

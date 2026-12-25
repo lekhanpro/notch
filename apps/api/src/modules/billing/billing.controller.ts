@@ -1,62 +1,77 @@
 import {
+  BadRequestException,
+  Body,
   Controller,
   Get,
+  Headers,
+  HttpCode,
+  HttpException,
   Post,
-  Param,
+  type RawBodyRequest,
   Req,
-  UseGuards,
 } from '@nestjs/common';
-import { ApiTags, ApiOperation } from '@nestjs/swagger';
+import { ApiExcludeEndpoint, ApiOperation, ApiTags } from '@nestjs/swagger';
+import type { Plan } from '@notch/shared/entitlements';
+import { checkoutSchema } from '@notch/shared/validation';
+import type { Request } from 'express';
+import {
+  CurrentTenant,
+  Public,
+  RequirePermission,
+  type Tenant,
+} from '../../common/access/access.decorators';
+import { ZodPipe } from '../../common/zod.pipe';
 import { BillingService } from './billing.service';
-import { AuthenticatedGuard } from '../../common/guards/authenticated.guard';
-import { RbacGuard } from '../../common/guards/rbac.guard';
-import { RequirePermission } from '../../common/decorators/require-permission.decorator';
 
-@ApiTags('Billing')
-@Controller('workspaces/:workspaceId/billing')
-@UseGuards(AuthenticatedGuard, RbacGuard)
+@ApiTags('billing')
+@Controller()
 export class BillingController {
-  constructor(private readonly billingService: BillingService) {}
+  constructor(private readonly billing: BillingService) {}
 
-  @Post('checkout')
+  @Get('workspaces/:workspaceId/billing')
+  @RequirePermission('billing:read')
+  @ApiOperation({ summary: 'Get plan, subscription status and usage' })
+  overview(@CurrentTenant() tenant: Tenant) {
+    return this.billing.overview(tenant);
+  }
+
+  @Post('workspaces/:workspaceId/billing/checkout')
   @RequirePermission('billing:manage')
+  @HttpCode(200)
   @ApiOperation({ summary: 'Create a Stripe Checkout session' })
-  async createCheckout(
-    @Req() req: any,
-    @Param('workspaceId') workspaceId: string,
+  checkout(
+    @CurrentTenant() tenant: Tenant,
+    @Body(new ZodPipe(checkoutSchema)) body: { plan: string },
   ) {
-    const url = await this.billingService.createCheckoutSession(
-      workspaceId,
-      req.session.userId,
-    );
-    return { url };
+    return this.billing.checkout(tenant, body.plan as Plan);
   }
 
-  @Post('portal')
+  @Post('workspaces/:workspaceId/billing/portal')
   @RequirePermission('billing:manage')
-  @ApiOperation({ summary: 'Create a Stripe Customer Portal session' })
-  async createPortal(@Param('workspaceId') workspaceId: string) {
-    const url = await this.billingService.createPortalSession(workspaceId);
-    return { url };
+  @HttpCode(200)
+  @ApiOperation({ summary: 'Create a Stripe customer portal session' })
+  portal(@CurrentTenant() tenant: Tenant) {
+    return this.billing.portal(tenant);
   }
 
-  @Get('plans')
-  @ApiOperation({ summary: 'Get available plans' })
-  async getPlans() {
-    return this.billingService.getPlans();
-  }
-
-  @Get('subscription')
-  @RequirePermission('billing:read')
-  @ApiOperation({ summary: 'Get current subscription details' })
-  async getSubscription(@Param('workspaceId') workspaceId: string) {
-    return this.billingService.getSubscription(workspaceId);
-  }
-
-  @Get('usage')
-  @RequirePermission('billing:read')
-  @ApiOperation({ summary: 'Get current usage metrics' })
-  async getUsage(@Param('workspaceId') workspaceId: string) {
-    return this.billingService.getUsage(workspaceId);
+  /** Authenticated by the Stripe signature instead of a session. */
+  @Post('webhooks/stripe')
+  @Public()
+  @HttpCode(200)
+  @ApiExcludeEndpoint()
+  async webhook(
+    @Req() request: RawBodyRequest<Request>,
+    @Headers('stripe-signature') signature?: string,
+  ) {
+    if (!signature || !request.rawBody) throw new BadRequestException('Missing signature');
+    let event;
+    try {
+      event = this.billing.verifyEvent(request.rawBody, signature);
+    } catch (error) {
+      if (error instanceof HttpException) throw error;
+      throw new BadRequestException('Invalid signature');
+    }
+    await this.billing.handleEvent(event);
+    return { received: true };
   }
 }
